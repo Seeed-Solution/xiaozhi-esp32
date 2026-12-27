@@ -133,6 +133,9 @@ bool FaceService::RecognizeOnce(std::vector<FaceHit>& hits, std::string* error) 
     auto network = Board::GetInstance().GetNetwork();
     auto http = network->CreateHttp(3);
     http->SetHeader("Transfer-Encoding", "chunked");
+    auto write_or_fail = [&http](const char* data, size_t size) -> bool {
+        return !http->Write(data, size);
+    };
     if (api_.load() == 1) {
         // SenseCraft-style recognizer: {"image_base64": "..."}
         size_t b64_len = 0;
@@ -149,18 +152,30 @@ bool FaceService::RecognizeOnce(std::vector<FaceHit>& hits, std::string* error) 
             return false;
         }
         static const char kPrefix[] = "{\"image_base64\":\"";
-        http->Write(kPrefix, sizeof(kPrefix) - 1);
-        http->Write(b64.data(), b64.size());
-        http->Write("\"}", 2);
+        if (write_or_fail(kPrefix, sizeof(kPrefix) - 1) ||
+            write_or_fail(b64.data(), b64.size()) ||
+            write_or_fail("\"}", 2)) {
+            http->Close();
+            if (error) *error = "upload failed";
+            return false;
+        }
     } else {
         http->SetHeader("Content-Type", "image/jpeg");
         if (!http->Open("POST", endpoint)) {
             if (error) *error = "connect failed";
             return false;
         }
-        http->Write(reinterpret_cast<const char*>(jpeg.data()), jpeg.size());
+        if (write_or_fail(reinterpret_cast<const char*>(jpeg.data()), jpeg.size())) {
+            http->Close();
+            if (error) *error = "upload failed";
+            return false;
+        }
     }
-    http->Write("", 0);
+    if (write_or_fail("", 0)) {
+        http->Close();
+        if (error) *error = "upload failed";
+        return false;
+    }
     auto status_res = http->GetStatusCode();
     int status = status_res.value_or(0);
     std::string body = http->ReadAll();

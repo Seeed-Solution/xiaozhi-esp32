@@ -281,7 +281,16 @@ private:
             bool is_charging = (IoExpanderGetLevel(BSP_PWR_VBUS_IN_DET) == 0);
             if (is_charging) {
                 ESP_LOGI(TAG, "charging");
-                GetBacklight()->SetBrightness(0);
+                // Serialize with battery polling on the main task. USB may have
+                // disconnected by the time the request is handled.
+                Application::GetInstance().Schedule([this]() {
+                    power_save_timer_->SetEnabled(false);
+                    if (IoExpanderGetLevel(BSP_PWR_VBUS_IN_DET) == 0) {
+                        GetBacklight()->SetBrightness(0);
+                    } else {
+                        power_save_timer_->SetEnabled(true);
+                    }
+                });
             } else {
                 IoExpanderSetLevel(BSP_PWR_SYSTEM, 0);
             }
@@ -1404,8 +1413,7 @@ public:
         WifiBoard::SetPowerSaveLevel(level);
     }
 
-    virtual bool GetBatteryLevel(int &level, bool& charging, bool& discharging) override {
-        static int last_discharging = -1;
+    virtual bool GetBatteryLevel(int& level, bool& charging, bool& discharging) override {
         static int low_battery_streak = 0;
         charging = (IoExpanderGetLevel(BSP_PWR_VBUS_IN_DET) == 0);
         discharging = !charging;
@@ -1428,10 +1436,9 @@ public:
             low_battery_streak = 0;
         }
 
-        if ((int)discharging != last_discharging) {
-            power_save_timer_->SetEnabled(discharging);
-            last_discharging = (int)discharging;
-        }
+        // Always synchronize, including the first snapshot and a short USB
+        // connection observed only by the shutdown callback. Re-enabling is a no-op.
+        power_save_timer_->SetEnabled(discharging);
         return true;
     }
 

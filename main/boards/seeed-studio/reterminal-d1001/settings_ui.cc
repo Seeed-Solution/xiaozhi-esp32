@@ -12,7 +12,7 @@
 #include <freertos/task.h>
 #include <material_symbols.h>
 #include <nvs.h>
-#include <ota_url.h>
+#include "ota.h"
 #include <ssid_manager.h>
 #include <wifi_manager.h>
 
@@ -1632,7 +1632,7 @@ void SettingsUi::ShowOtaUrlPage() {
     lv_obj_set_style_pad_left(ota_status_label_, 4, 0);
 
     textarea_ = MakeTextArea(form, "http://192.168.x.x:18002/xiaozhi/ota/",
-                             static_cast<int>(wifi_config::kMaxOtaUrlLength));
+                             static_cast<int>(Ota::kMaxUrlLength));
     if (!current_url.empty()) {
         lv_textarea_set_text(textarea_, current_url.c_str());
     }
@@ -2648,7 +2648,7 @@ void SettingsUi::HandleAction(Action action, int index) {
                 return;
             }
             std::string url = TrimAsciiWhitespace(lv_textarea_get_text(textarea_));
-            if (!wifi_config::IsValidOtaUrl(url)) {
+            if (!Ota::IsValidUrl(url)) {
                 if (ota_status_label_ != nullptr) {
                     lv_label_set_text(ota_status_label_, "请输入 http:// 或 https:// 开头的有效地址");
                     lv_obj_set_style_text_color(ota_status_label_, lv_color_hex(kDangerColor), 0);
