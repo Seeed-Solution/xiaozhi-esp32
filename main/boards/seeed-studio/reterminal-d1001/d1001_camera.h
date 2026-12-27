@@ -36,7 +36,9 @@ private:
 #endif  // CONFIG_XIAOZHI_ENABLE_ROTATE_CAMERA_IMAGE
     int video_fd_ = -1;
     std::atomic<bool> streaming_on_{false};
-    bool preview_enabled_ = true;
+    // Shared with main-loop preview closures so they can check preview state
+    // without capturing `this` or taking capture_mutex_.
+    std::shared_ptr<std::atomic<bool>> preview_enabled_ = std::make_shared<std::atomic<bool>>(true);
     std::recursive_mutex capture_mutex_;
     struct MmapBuffer {
         void* start = nullptr;
@@ -60,7 +62,7 @@ public:
     // service); take_photo keeps the preview.
     void SetPreviewEnabled(bool enabled) {
         std::lock_guard<std::recursive_mutex> lock(capture_mutex_);
-        preview_enabled_ = enabled;
+        preview_enabled_->store(enabled, std::memory_order_release);
     }
     bool SupportsBackgroundCapture() const override { return true; }
 

@@ -883,7 +883,8 @@ public:
         uint32_t format = 1;
     }} frame_;
     uint8_t dummy_pixel = 0;
-    bool preview_enabled_ = true;
+    std::shared_ptr<std::atomic<bool>> preview_enabled_ =
+        std::make_shared<std::atomic<bool>>(true);
     std::recursive_mutex capture_mutex_;
     std::mutex explain_url_mutex_;
     std::string explain_url_;
@@ -896,7 +897,7 @@ public:
 
     bool Capture() {{
         std::lock_guard<std::recursive_mutex> lock(capture_mutex_);
-        last_preview_seen = preview_enabled_;
+        last_preview_seen = preview_enabled_->load(std::memory_order_acquire);
         ++seen_preview_in_capture;
         frame_.data = &dummy_pixel;
         frame_.len = 1;
@@ -939,12 +940,12 @@ int main() {{
     cam.SetPreviewEnabled(true);
     assert(cam.CaptureRaw(rf));
     assert(!cam.last_preview_seen);
-    assert(cam.preview_enabled_);
+    assert(cam.preview_enabled_->load());
 
     cam.SetPreviewEnabled(false);
     assert(cam.CaptureRaw(rf));
     assert(!cam.last_preview_seen);
-    assert(!cam.preview_enabled_);
+    assert(!cam.preview_enabled_->load());
     cam.SetPreviewEnabled(true);
 
     // 2. SetExplainUrl MUST NOT block while Explain holds capture_mutex_.
@@ -1205,6 +1206,318 @@ int main() {{
 }}
 """
         compile_and_run(self, code, sanitizers=('thread',))
+
+    def test_camera_capture_preview_marshals_to_main_loop_and_frees_once(self):
+        cam_h = (D1001_DIR / 'd1001_camera.h').read_text(encoding='utf8')
+        cam_cc = (D1001_DIR / 'd1001_camera.cc').read_text(encoding='utf8')
+        set_preview = extract_statement(cam_h, 'void SetPreviewEnabled(bool enabled)', '}')
+        schedule_fn = (
+            extract_block(cam_cc, 'static void SchedulePreviewImage(')
+            if 'static void SchedulePreviewImage(' in cam_cc
+            else ''
+        )
+        capture_fn = extract_block(cam_cc, 'bool D1001Camera::Capture()')
+        dtor_fn = extract_block(cam_cc, 'D1001Camera::~D1001Camera()')
+        dtor_preview_line = (
+            'preview_enabled_->store(false, std::memory_order_release);'
+            if 'preview_enabled_->store(false, std::memory_order_release);' in dtor_fn
+            else ''
+        )
+        preview_tail_start = capture_fn.index('auto display = Board::GetInstance().GetDisplay();')
+        preview_tail_body = capture_fn[preview_tail_start : capture_fn.rindex('}') + 1]
+
+        code = f"""
+#include <atomic>
+#include <cassert>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+#define TAG "PreviewTest"
+#define ESP_LOGE(...) ((void)0)
+#define MALLOC_CAP_SPIRAM 1
+#define MALLOC_CAP_8BIT 2
+#define V4L2_PIX_FMT_YUYV 1
+#define V4L2_PIX_FMT_UYVY 2
+#define V4L2_PIX_FMT_YUV420 3
+#define V4L2_PIX_FMT_RGB24 4
+#define V4L2_PIX_FMT_RGB565 5
+using lv_color_format_t = int;
+using v4l2_pix_fmt_t = uint32_t;
+constexpr lv_color_format_t LV_COLOR_FORMAT_RGB565 = 1;
+
+// Stubs for unused YUV conversion path in the extracted preview block.
+struct esp_imgfx_color_convert_cfg_t {{
+    struct {{ int16_t width; int16_t height; }} in_res;
+    int in_pixel_fmt;
+    int out_pixel_fmt;
+    int color_space_std;
+}};
+using esp_imgfx_color_convert_handle_t = void*;
+using esp_imgfx_err_t = int;
+using esp_imgfx_pixel_fmt_t = int;
+constexpr int ESP_IMGFX_PIXEL_FMT_RGB565_LE = 1;
+constexpr int ESP_IMGFX_COLOR_SPACE_STD_BT601 = 1;
+constexpr int ESP_IMGFX_ERR_OK = 0;
+struct esp_imgfx_data_t {{ uint8_t* data; size_t data_len; }};
+int esp_imgfx_color_convert_open(esp_imgfx_color_convert_cfg_t*, esp_imgfx_color_convert_handle_t*) {{ return -1; }}
+int esp_imgfx_color_convert_process(esp_imgfx_color_convert_handle_t, esp_imgfx_data_t*, esp_imgfx_data_t*) {{ return -1; }}
+void esp_imgfx_color_convert_close(esp_imgfx_color_convert_handle_t) {{}}
+
+// Track every allocation and free to prove exact single-free on every path.
+std::mutex g_alloc_mu;
+std::unordered_map<void*, int> g_live_allocs;
+int g_total_allocs = 0;
+int g_total_frees = 0;
+
+void* heap_caps_malloc(size_t n, int) {{
+    void* p = std::malloc(n);
+    assert(p != nullptr);
+    std::lock_guard<std::mutex> lock(g_alloc_mu);
+    ++g_total_allocs;
+    g_live_allocs[p] = 1;
+    return p;
+}}
+void heap_caps_free(void* p) {{
+    assert(p != nullptr);
+    std::lock_guard<std::mutex> lock(g_alloc_mu);
+    auto it = g_live_allocs.find(p);
+    assert(it != g_live_allocs.end() && it->second == 1);
+    g_live_allocs.erase(it);
+    ++g_total_frees;
+    std::free(p);
+}}
+
+struct LvglImage {{
+    virtual ~LvglImage() = default;
+}};
+struct LvglAllocatedImage : public LvglImage {{
+    uint8_t* data = nullptr;
+    size_t size = 0;
+    int width = 0;
+    int height = 0;
+    int stride = 0;
+    int cf = 0;
+    LvglAllocatedImage(void* d, size_t s, int w, int h, int st, int c)
+        : data(static_cast<uint8_t*>(d)), size(s), width(w), height(h), stride(st), cf(c) {{}}
+    ~LvglAllocatedImage() override {{
+        if (data) {{
+            heap_caps_free(data);
+            data = nullptr;
+        }}
+    }}
+}};
+
+std::thread::id g_main_thread_id;
+std::atomic<bool> g_mutex_held_by_capture{{false}};
+
+struct Display {{
+    std::atomic<int> preview_calls{{0}};
+    std::thread::id last_call_thread;
+    bool mutex_held_on_call = false;
+    void SetPreviewImage(std::unique_ptr<LvglImage> image) {{
+        assert(image != nullptr);
+        last_call_thread = std::this_thread::get_id();
+        mutex_held_on_call = g_mutex_held_by_capture.load(std::memory_order_acquire);
+        preview_calls.fetch_add(1, std::memory_order_acq_rel);
+        // Check that SetPreviewImage ONLY runs on the main-loop thread.
+        assert(last_call_thread == g_main_thread_id);
+        assert(!mutex_held_on_call);
+        // image destructor frees buffer here (exact single-free).
+    }}
+}};
+
+struct Board {{
+    std::atomic<Display*> display{{nullptr}};
+    static Board& GetInstance() {{
+        static Board b;
+        return b;
+    }}
+    Display* GetDisplay() {{ return display.load(std::memory_order_acquire); }}
+}};
+
+struct Application {{
+    std::mutex mu;
+    std::vector<std::function<void()>> queue;
+    int schedule_calls = 0;
+    bool mutex_held_on_schedule = false;
+    static Application& GetInstance() {{
+        static Application a;
+        return a;
+    }}
+    void Schedule(std::function<void()>&& cb) {{
+        // Copyable check for std::function<void()>
+        std::function<void()> copy = cb;
+        (void)copy;
+        std::lock_guard<std::mutex> lock(mu);
+        ++schedule_calls;
+        queue.push_back(std::move(cb));
+    }}
+    void DrainOnMainThread() {{
+        assert(std::this_thread::get_id() == g_main_thread_id);
+        std::vector<std::function<void()>> batch;
+        {{
+            std::lock_guard<std::mutex> lock(mu);
+            batch.swap(queue);
+        }}
+        for (auto& fn : batch) {{
+            fn();
+        }}
+    }}
+    void DropAll() {{
+        std::lock_guard<std::mutex> lock(mu);
+        queue.clear();
+    }}
+}};
+
+{schedule_fn}
+
+class D1001Camera {{
+public:
+    struct {{
+        uint8_t* data = nullptr;
+        size_t len = 0;
+        uint16_t width = 4;
+        uint16_t height = 4;
+        v4l2_pix_fmt_t format = V4L2_PIX_FMT_RGB565;
+    }} frame_;
+    std::shared_ptr<std::atomic<bool>> preview_enabled_ =
+        std::make_shared<std::atomic<bool>>(true);
+    std::recursive_mutex capture_mutex_;
+
+    ~D1001Camera() {{
+        {dtor_preview_line}
+    }}
+
+    {set_preview}
+
+    bool RunPreviewTail() {{
+        std::lock_guard<std::recursive_mutex> lock(capture_mutex_);
+        g_mutex_held_by_capture.store(true, std::memory_order_release);
+        struct Guard {{
+            ~Guard() {{ g_mutex_held_by_capture.store(false, std::memory_order_release); }}
+        }} g;
+        {preview_tail_body}
+}};
+
+static void check_no_leaks(int expected_total) {{
+    std::lock_guard<std::mutex> lock(g_alloc_mu);
+    assert(g_live_allocs.empty());
+    assert(g_total_allocs == expected_total);
+    assert(g_total_frees == expected_total);
+}}
+
+int main() {{
+    g_main_thread_id = std::this_thread::get_id();
+    std::vector<uint8_t> pixels(4 * 4 * 2, 0xAB);
+    Display disp;
+    Board::GetInstance().display.store(&disp, std::memory_order_release);
+
+    // 1. Worker thread Capture() -> preview executes ONLY on main-loop thread,
+    //    without capture_mutex_ held; freed exactly once.
+    {{
+        D1001Camera cam;
+        cam.frame_.data = pixels.data();
+        cam.frame_.len = pixels.size();
+        std::thread worker([&]() {{ assert(cam.RunPreviewTail()); }});
+        worker.join();
+        assert(disp.preview_calls.load() == 0);
+        assert(Application::GetInstance().schedule_calls == 1);
+        Application::GetInstance().DrainOnMainThread();
+        assert(disp.preview_calls.load() == 1);
+        check_no_leaks(1);
+    }}
+
+    // 2. Queued closure dropped/destroyed without running -> freed exactly once.
+    {{
+        D1001Camera cam;
+        cam.frame_.data = pixels.data();
+        cam.frame_.len = pixels.size();
+        std::thread worker([&]() {{ assert(cam.RunPreviewTail()); }});
+        worker.join();
+        Application::GetInstance().DropAll();
+        assert(disp.preview_calls.load() == 1);
+        check_no_leaks(2);
+    }}
+
+    // 3. Preview disabled before Capture() -> not scheduled, not displayed, freed once.
+    {{
+        D1001Camera cam;
+        cam.frame_.data = pixels.data();
+        cam.frame_.len = pixels.size();
+        cam.SetPreviewEnabled(false);
+        std::thread worker([&]() {{ assert(cam.RunPreviewTail()); }});
+        worker.join();
+        assert(Application::GetInstance().schedule_calls == 2);
+        Application::GetInstance().DrainOnMainThread();
+        assert(disp.preview_calls.load() == 1);
+        check_no_leaks(3);
+    }}
+
+    // 4. Preview disabled AFTER Capture() but BEFORE main loop executes closure ->
+    //    not displayed, freed once.
+    {{
+        D1001Camera cam;
+        cam.frame_.data = pixels.data();
+        cam.frame_.len = pixels.size();
+        std::thread worker([&]() {{ assert(cam.RunPreviewTail()); }});
+        worker.join();
+        cam.SetPreviewEnabled(false);
+        Application::GetInstance().DrainOnMainThread();
+        assert(disp.preview_calls.load() == 1);
+        check_no_leaks(4);
+    }}
+
+    // 5. Display becomes nullptr before main loop executes closure ->
+    //    not displayed, freed once.
+    {{
+        D1001Camera cam;
+        cam.frame_.data = pixels.data();
+        cam.frame_.len = pixels.size();
+        std::thread worker([&]() {{ assert(cam.RunPreviewTail()); }});
+        worker.join();
+        Board::GetInstance().display.store(nullptr, std::memory_order_release);
+        Application::GetInstance().DrainOnMainThread();
+        assert(disp.preview_calls.load() == 1);
+        Board::GetInstance().display.store(&disp, std::memory_order_release);
+        check_no_leaks(5);
+    }}
+
+    // 6. Camera destroyed before main loop executes closure -> no dangling `this`,
+    //    preview dropped cleanly, freed once.
+    {{
+        auto cam = std::make_unique<D1001Camera>();
+        cam->frame_.data = pixels.data();
+        cam->frame_.len = pixels.size();
+        std::thread worker([&]() {{ assert(cam->RunPreviewTail()); }});
+        worker.join();
+        cam.reset();
+        Application::GetInstance().DrainOnMainThread();
+        assert(disp.preview_calls.load() == 1);
+        check_no_leaks(6);
+    }}
+
+    // 7. Synchronous fallback on main loop thread -> runs on main loop, freed once.
+    {{
+        D1001Camera cam;
+        cam.frame_.data = pixels.data();
+        cam.frame_.len = pixels.size();
+        const int before = disp.preview_calls.load();
+        assert(cam.RunPreviewTail());
+        Application::GetInstance().DrainOnMainThread();
+        assert(disp.preview_calls.load() == before + 1);
+        check_no_leaks(7);
+    }}
+    return 0;
+}}
+"""
+        compile_and_run(self, code, sanitizers=('address', 'undefined'))
 
 
 if __name__ == '__main__':

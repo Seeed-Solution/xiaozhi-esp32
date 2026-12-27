@@ -15,6 +15,7 @@
 #include "esp_video_init.h"
 #include "linux/videodev2.h"
 
+#include "application.h"
 #include "board.h"
 #include "display.h"
 #include "esp_jpeg_common.h"
@@ -389,6 +390,7 @@ D1001Camera::D1001Camera(const esp_video_init_config_t& config) {
 }
 
 D1001Camera::~D1001Camera() {
+    preview_enabled_->store(false, std::memory_order_release);
     if (streaming_on_ && video_fd_ >= 0) {
         int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
         ioctl(video_fd_, VIDIOC_STREAMOFF, &type);
@@ -410,6 +412,33 @@ void D1001Camera::SetExplainUrl(const std::string& url, const std::string& token
     std::lock_guard<std::mutex> lock(explain_url_mutex_);
     explain_url_ = url;
     explain_token_ = token;
+}
+
+static void SchedulePreviewImage(uint8_t* data, size_t size, uint16_t w, uint16_t h, size_t stride,
+                                 lv_color_format_t color_format,
+                                 const std::shared_ptr<std::atomic<bool>>& preview_enabled) {
+    if (preview_enabled == nullptr || !preview_enabled->load(std::memory_order_acquire)) {
+        heap_caps_free(data);
+        return;
+    }
+    // Wrap unique_ptr in shared_ptr so the closure is copyable for
+    // std::function<void()> and frees the buffer exactly once on every path,
+    // including when the queued closure is destroyed without running.
+    auto pending = std::make_shared<std::unique_ptr<LvglAllocatedImage>>(
+        std::make_unique<LvglAllocatedImage>(data, size, w, h, stride, color_format));
+    Application::GetInstance().Schedule([pending, preview_enabled]() {
+        if (!preview_enabled->load(std::memory_order_acquire)) {
+            return;
+        }
+        auto display = Board::GetInstance().GetDisplay();
+        if (display == nullptr) {
+            return;
+        }
+        auto owned = std::move(*pending);
+        if (owned != nullptr) {
+            display->SetPreviewImage(std::move(owned));
+        }
+    });
 }
 
 bool D1001Camera::Capture() {
@@ -884,13 +913,7 @@ bool D1001Camera::Capture() {
                 return false;
         }
 
-        if (preview_enabled_) {
-            auto image = std::make_unique<LvglAllocatedImage>(data, lvgl_image_size, w, h,
-                                                              stride, color_format);
-            display->SetPreviewImage(std::move(image));
-        } else {
-            heap_caps_free(data);
-        }
+        SchedulePreviewImage(data, lvgl_image_size, w, h, stride, color_format, preview_enabled_);
     }
     return true;
 }
@@ -1171,10 +1194,10 @@ bool D1001Camera::CaptureToJpeg(std::vector<uint8_t>& out) {
 
 bool D1001Camera::CaptureRaw(RawFrame& out) {
     std::lock_guard<std::recursive_mutex> lock(capture_mutex_);
-    const bool prev_preview = preview_enabled_;
-    preview_enabled_ = false;
+    const bool prev_preview = preview_enabled_->load(std::memory_order_acquire);
+    preview_enabled_->store(false, std::memory_order_release);
     bool ok = Capture();
-    preview_enabled_ = prev_preview;
+    preview_enabled_->store(prev_preview, std::memory_order_release);
     if (!ok || frame_.data == nullptr) {
         return false;
     }
