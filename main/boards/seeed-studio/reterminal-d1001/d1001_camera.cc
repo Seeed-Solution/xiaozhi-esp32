@@ -17,9 +17,9 @@
 
 #include "application.h"
 #include "board.h"
+#include "d1001_camera.h"
 #include "display.h"
 #include "esp_jpeg_common.h"
-#include "d1001_camera.h"
 #include "jpg/image_to_jpeg.h"
 #include "jpg/jpeg_to_image.h"
 #include "lvgl_display.h"
