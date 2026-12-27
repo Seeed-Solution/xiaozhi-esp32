@@ -17,6 +17,9 @@ public:
     virtual std::expected<std::string, std::string> Explain(const std::string& question,
                                                             const std::string& url,
                                                             const std::string& token) = 0;
+    // Opt-in: Capture() and Explain() are safe to call from a task other than the main loop,
+    // concurrently with everything else that touches this camera.
+    virtual bool SupportsBackgroundCapture() const { return false; }
 };
 
 #endif  // CAMERA_H

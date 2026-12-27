@@ -1,6 +1,7 @@
 #ifndef MCP_SERVER_H
 #define MCP_SERVER_H
 
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -427,6 +428,7 @@ private:
     ToolCallback callback_;
     ContextToolCallback context_callback_ = nullptr;
     bool user_only_ = false;
+    bool async_ = false;
 
 public:
     McpTool(const std::string& name, const std::string& description, const PropertyList& properties,
@@ -441,6 +443,11 @@ public:
           context_callback_(callback) {}
 
     void set_user_only(bool user_only) { user_only_ = user_only; }
+    // Marks a tool that blocks for seconds (camera, network). Its callback may run on a
+    // short-lived worker task instead of the main loop, so it must be safe on either. Set
+    // before AddTool(); a registered tool is immutable.
+    void set_async(bool async) { async_ = async; }
+    inline bool is_async() const { return async_; }
     inline const std::string& name() const { return name_; }
     inline const std::string& description() const { return description_; }
     inline const PropertyList& properties() const { return properties_; }
@@ -620,6 +627,8 @@ public:
                          const PropertyList& properties, ToolCallback callback);
     void ParseMessage(const cJSON* json, ResponseSender response_sender = nullptr);
     void ParseMessage(const std::string& message, ResponseSender response_sender = nullptr);
+    // True while an async tool is running or queued. Callable from any task.
+    bool HasAsyncToolInFlight() const { return async_in_flight_.load(std::memory_order_acquire); }
 
 private:
     McpServer();
@@ -643,6 +652,7 @@ private:
 
     mutable std::mutex tools_mutex_;
     std::vector<std::shared_ptr<McpTool>> tools_;
+    std::atomic<bool> async_in_flight_{false};
 };
 
 #endif  // MCP_SERVER_H
