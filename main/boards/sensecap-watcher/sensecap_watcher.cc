@@ -21,6 +21,7 @@
 #include <wifi_manager.h>
 #include <ssid_manager.h>
 
+#include <atomic>
 #include <esp_log.h>
 #include <esp_check.h>
 #include <esp_lcd_panel_io.h>
@@ -261,6 +262,8 @@ private:
     esp_lcd_panel_io_handle_t panel_io_ = nullptr;
     esp_lcd_panel_handle_t panel_ = nullptr;
     uint32_t long_press_cnt_;
+    std::atomic<bool> knob_interrupt_consumed_{false};
+    std::atomic<bool> screen_cast_connecting_{false};
     button_driver_t* btn_driver_ = nullptr;
     static SensecapWatcher* instance_;
     SscmaCamera* camera_ = nullptr;
@@ -447,9 +450,29 @@ private:
         };
         
         ESP_ERROR_CHECK(iot_button_create(&btn_config, btn_driver_, &btns));
-        
+
+        // Interrupt TTS/notification immediately on press-down instead of waiting for release,
+        // while keeping settings UI and long-press power-off / factory-reset behavior intact.
+        iot_button_register_cb(btns, BUTTON_PRESS_DOWN, nullptr, [](void* button_handle, void* usr_data) {
+            auto self = static_cast<SensecapWatcher*>(usr_data);
+            self->knob_interrupt_consumed_.store(false);
+            if (self->settings_ui_ && self->settings_ui_->IsOpen()) {
+                return;
+            }
+            auto& app = Application::GetInstance();
+            DeviceState state = app.GetDeviceState();
+            if (state == kDeviceStateSpeaking || state == kDeviceStateNotifying) {
+                self->power_save_timer_->WakeUp();
+                self->knob_interrupt_consumed_.store(true);
+                app.ToggleChatState();
+            }
+        }, this);
+
         iot_button_register_cb(btns, BUTTON_SINGLE_CLICK, nullptr, [](void* button_handle, void* usr_data) {
             auto self = static_cast<SensecapWatcher*>(usr_data);
+            if (self->knob_interrupt_consumed_.exchange(false)) {
+                return;
+            }
             self->power_save_timer_->WakeUp();
 
             if (self->settings_ui_ && self->settings_ui_->IsOpen()) {
@@ -467,6 +490,7 @@ private:
         
         iot_button_register_cb(btns, BUTTON_LONG_PRESS_START, nullptr, [](void* button_handle, void* usr_data) {
             auto self = static_cast<SensecapWatcher*>(usr_data);
+            self->knob_interrupt_consumed_.store(false);
             bool is_charging = (self->IoExpanderGetLevel(BSP_PWR_VBUS_IN_DET) == 0);
             self->long_press_cnt_ = 0;
             if (is_charging) {
@@ -1304,11 +1328,28 @@ private:
 
         config.enabled = true;
         RemoteDisplay::SaveConfig(config);
-        bool connected = remote->StartWithConfig();
-        if (connected) {
-            return std::string("{\"success\":true,\"casting\":true,\"enabled\":true,\"configured\":true,\"message\":\"投屏已连接\"}");
+
+        // StartWithConfig() may block up to 6s on TCP reachability + WebSocket handshake;
+        // run it on a low-priority worker so self.screen_cast never freezes the main event loop.
+        bool expected = false;
+        if (screen_cast_connecting_.compare_exchange_strong(expected, true)) {
+            BaseType_t created = xTaskCreate([](void* arg) {
+                auto* self = static_cast<SensecapWatcher*>(arg);
+                auto* rd = RemoteDisplay::GetInstance();
+                if (rd->StartWithConfig()) {
+                    ESP_LOGI(TAG, "Remote display connected in background");
+                } else {
+                    ESP_LOGW(TAG, "Remote display connect failed; background retry scheduled");
+                }
+                self->screen_cast_connecting_.store(false);
+                vTaskDelete(nullptr);
+            }, "screen_cast_conn", 3072, this, 1, nullptr);
+            if (created != pdPASS) {
+                screen_cast_connecting_.store(false);
+                remote->RequestReconnect();
+            }
         }
-        return std::string("{\"success\":true,\"casting\":false,\"enabled\":true,\"configured\":true,\"message\":\"暂时无法连接，已在后台重试\"}");
+        return std::string("{\"success\":true,\"casting\":false,\"enabled\":true,\"configured\":true,\"message\":\"正在后台连接投屏\"}");
     }
 
     std::string StopScreenCast() {

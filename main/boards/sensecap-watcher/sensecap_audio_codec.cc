@@ -2,6 +2,8 @@
 #include "remote_display.h"
 #include "settings.h"
 
+#include <algorithm>
+#include <climits>
 #include <cstring>
 #include <esp_log.h>
 #include <driver/i2c_master.h>
@@ -9,12 +11,40 @@
 
 static const char TAG[] = "SensecapAudioCodec";
 
+#if WATCHER_EXPERIMENTAL_SW_LOOPBACK_AEC
+static inline int16_t ScaleLoopbackSample(int16_t sample) {
+#if WATCHER_SW_LOOPBACK_GAIN_NUM == WATCHER_SW_LOOPBACK_GAIN_DEN
+    return sample;
+#else
+    int32_t scaled = (static_cast<int32_t>(sample) * WATCHER_SW_LOOPBACK_GAIN_NUM) /
+                     WATCHER_SW_LOOPBACK_GAIN_DEN;
+    if (scaled > INT16_MAX) {
+        return INT16_MAX;
+    }
+    if (scaled < INT16_MIN) {
+        return INT16_MIN;
+    }
+    return static_cast<int16_t>(scaled);
+#endif
+}
+#endif
+
 SensecapAudioCodec::SensecapAudioCodec(void* i2c_master_handle, int input_sample_rate, int output_sample_rate,
     gpio_num_t mclk, gpio_num_t bclk, gpio_num_t ws, gpio_num_t dout, gpio_num_t din,
     gpio_num_t pa_pin, uint8_t es8311_addr, uint8_t es7243e_addr, bool input_reference) {
     duplex_ = true; // 是否双工
+#if WATCHER_EXPERIMENTAL_SW_LOOPBACK_AEC
+    // Experimental software TX loopback provides an interleaved "MR" stream (ch0=mic, ch1=ref)
+    // to AFE. Stop-loss rule: Watcher lacks ES8311->ES7243E hardware loopback; if PA nonlinear
+    // distortion defeats on-device AEC, keep WATCHER_EXPERIMENTAL_SW_LOOPBACK_AEC=0 and use
+    // short TTS (<3s) + knob interrupt + server AEC.
+    (void)input_reference;
+    input_reference_ = true;
+    input_channels_ = 2;
+#else
     input_reference_ = input_reference; // 是否使用参考输入，实现回声消除
     input_channels_ = input_reference_ ? 2 : 1; // 输入通道数
+#endif
     input_sample_rate_ = input_sample_rate;
     output_sample_rate_ = output_sample_rate;
 
@@ -81,7 +111,15 @@ SensecapAudioCodec::SensecapAudioCodec(void* i2c_master_handle, int input_sample
     esp_codec_set_disable_when_closed(output_dev_, false);
     esp_codec_set_disable_when_closed(input_dev_, false);
 
+#if WATCHER_EXPERIMENTAL_SW_LOOPBACK_AEC
+    ESP_LOGW(TAG,
+             "SensecapAudioDevice initialized with EXPERIMENTAL SW TX loopback AEC "
+             "(delay=%dms, gain=%d/%d, ring=%u samples)",
+             WATCHER_SW_LOOPBACK_DELAY_MS, WATCHER_SW_LOOPBACK_GAIN_NUM,
+             WATCHER_SW_LOOPBACK_GAIN_DEN, static_cast<unsigned>(kLoopbackRingCapacity));
+#else
     ESP_LOGI(TAG, "SensecapAudioDevice initialized");
+#endif
 }
 
 SensecapAudioCodec::~SensecapAudioCodec() {
@@ -170,6 +208,34 @@ void SensecapAudioCodec::SetOutputVolume(int volume) {
 }
 
 void SensecapAudioCodec::EnableInput(bool enable) {
+#if WATCHER_EXPERIMENTAL_SW_LOOPBACK_AEC
+    std::lock_guard<std::mutex> in_lock(input_mutex_);
+    if (enable == input_enabled_) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> ctrl_lock(data_if_mutex_);
+        if (enable) {
+            esp_codec_dev_sample_info_t fs = {
+                .bits_per_sample = 16,
+                .channel = 2,
+                .channel_mask = ESP_CODEC_DEV_MAKE_CHANNEL_MASK(1),
+                .sample_rate = (uint32_t)output_sample_rate_,
+                .mclk_multiple = 0,
+            };
+            ESP_ERROR_CHECK(esp_codec_dev_open(input_dev_, &fs));
+            ESP_ERROR_CHECK(esp_codec_dev_set_in_gain(input_dev_, 27.0));
+        } else {
+            ESP_ERROR_CHECK(esp_codec_dev_close(input_dev_));
+        }
+    }
+    AudioCodec::EnableInput(enable);
+    {
+        std::lock_guard<std::mutex> lb_lock(loopback_mutex_);
+        loopback_input_active_ = enable;
+        ResetLoopbackBufferLocked();
+    }
+#else
     std::lock_guard<std::mutex> lock(data_if_mutex_);
     if (enable == input_enabled_) {
         return;
@@ -188,9 +254,56 @@ void SensecapAudioCodec::EnableInput(bool enable) {
         ESP_ERROR_CHECK(esp_codec_dev_close(input_dev_));
     }
     AudioCodec::EnableInput(enable);
+#endif
 }
 
 void SensecapAudioCodec::EnableOutput(bool enable) {
+#if WATCHER_EXPERIMENTAL_SW_LOOPBACK_AEC
+    std::lock_guard<std::mutex> out_lock(output_mutex_);
+    if (enable == output_enabled_) {
+        return;
+    }
+    if (!enable) {
+        std::lock_guard<std::mutex> lb_lock(loopback_mutex_);
+        loopback_output_active_ = false;
+        ResetLoopbackBufferLocked();
+    }
+    {
+        std::lock_guard<std::mutex> ctrl_lock(data_if_mutex_);
+        if (enable) {
+            // Play 16bit 1 channel
+            esp_codec_dev_sample_info_t fs = {
+                .bits_per_sample = 16,
+                .channel = 1,
+                .channel_mask = 0,
+                .sample_rate = (uint32_t)output_sample_rate_,
+                .mclk_multiple = 0,
+            };
+            ESP_ERROR_CHECK(esp_codec_dev_open(output_dev_, &fs));
+            ESP_ERROR_CHECK(esp_codec_dev_set_out_vol(output_dev_, output_volume_));
+            if (pa_pin_ != GPIO_NUM_NC) {
+                gpio_set_level(pa_pin_, 1);
+            }
+        } else {
+            ESP_ERROR_CHECK(esp_codec_dev_close(output_dev_));
+            if (pa_pin_ != GPIO_NUM_NC) {
+                gpio_set_level(pa_pin_, 0);
+            }
+            // TX is the I2S master and drives BCLK/WS for the ES7243E mic; closing the
+            // output disables it, so re-enable to keep the clocks running for capture.
+            esp_err_t ret = i2s_channel_enable(tx_handle_);
+            if (ret != ESP_OK && ret != ESP_ERR_INVALID_STATE) {  // INVALID_STATE: still enabled
+                ESP_LOGW(TAG, "Failed to keep TX clock running: %s", esp_err_to_name(ret));
+            }
+        }
+    }
+    AudioCodec::EnableOutput(enable);
+    if (enable) {
+        std::lock_guard<std::mutex> lb_lock(loopback_mutex_);
+        loopback_output_active_ = true;
+        ResetLoopbackBufferLocked();
+    }
+#else
     std::lock_guard<std::mutex> lock(data_if_mutex_);
     if (enable == output_enabled_) {
         return;
@@ -222,9 +335,132 @@ void SensecapAudioCodec::EnableOutput(bool enable) {
         }
     }
     AudioCodec::EnableOutput(enable);
+#endif
 }
 
+#if WATCHER_EXPERIMENTAL_SW_LOOPBACK_AEC
+void SensecapAudioCodec::ResetLoopbackBufferLocked() {
+    loopback_read_idx_ = 0;
+    loopback_write_idx_ = 0;
+    loopback_count_ = 0;
+    loopback_primed_ = false;
+}
+
+void SensecapAudioCodec::PushLoopbackSamples(const int16_t* data, int samples) {
+    if (data == nullptr || samples <= 0) {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(loopback_mutex_);
+    if (!loopback_output_active_ || !loopback_input_active_) {
+        if (loopback_count_ > 0 || loopback_primed_) {
+            ResetLoopbackBufferLocked();
+        }
+        return;
+    }
+
+    // Prime the configured delay offset with silence on the start of a new playback burst
+    // so Read() aligns the TX reference with DMA + speaker-to-mic acoustic latency.
+    if (!loopback_primed_) {
+        ResetLoopbackBufferLocked();
+        if (kLoopbackDelaySamples > 0) {
+            std::memset(loopback_ring_.data(), 0, kLoopbackDelaySamples * sizeof(int16_t));
+            loopback_write_idx_ = kLoopbackDelaySamples % kLoopbackRingCapacity;
+            loopback_count_ = kLoopbackDelaySamples;
+        }
+        loopback_primed_ = true;
+    }
+
+    size_t count = static_cast<size_t>(samples);
+    if (count >= kLoopbackRingCapacity) {
+        data += (count - kLoopbackRingCapacity);
+        count = kLoopbackRingCapacity;
+        ResetLoopbackBufferLocked();
+        loopback_primed_ = true;
+    } else if (loopback_count_ + count > kLoopbackRingCapacity) {
+        size_t overflow = loopback_count_ + count - kLoopbackRingCapacity;
+        loopback_read_idx_ = (loopback_read_idx_ + overflow) % kLoopbackRingCapacity;
+        loopback_count_ -= overflow;
+    }
+
+    for (size_t i = 0; i < count; ++i) {
+        loopback_ring_[loopback_write_idx_] = ScaleLoopbackSample(data[i]);
+        ++loopback_write_idx_;
+        if (loopback_write_idx_ == kLoopbackRingCapacity) {
+            loopback_write_idx_ = 0;
+        }
+    }
+    loopback_count_ += count;
+}
+
+void SensecapAudioCodec::PopLoopbackAndInterleave(int16_t* dest, const int16_t* mic, size_t frames) {
+    std::lock_guard<std::mutex> lock(loopback_mutex_);
+    if (!loopback_output_active_) {
+        if (loopback_count_ > 0 || loopback_primed_) {
+            ResetLoopbackBufferLocked();
+        }
+        for (size_t i = 0; i < frames; ++i) {
+            dest[2 * i] = mic[i];
+            dest[2 * i + 1] = 0;
+        }
+        return;
+    }
+
+    for (size_t i = 0; i < frames; ++i) {
+        dest[2 * i] = mic[i];
+        if (loopback_count_ > 0) {
+            dest[2 * i + 1] = loopback_ring_[loopback_read_idx_];
+            ++loopback_read_idx_;
+            if (loopback_read_idx_ == kLoopbackRingCapacity) {
+                loopback_read_idx_ = 0;
+            }
+            --loopback_count_;
+        } else {
+            dest[2 * i + 1] = 0;
+        }
+    }
+
+    if (loopback_count_ == 0) {
+        loopback_primed_ = false;
+    }
+}
+#endif
+
 int SensecapAudioCodec::Read(int16_t* dest, int samples) {
+#if WATCHER_EXPERIMENTAL_SW_LOOPBACK_AEC
+    if (dest == nullptr || samples <= 0) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> in_lock(input_mutex_);
+    if (!input_enabled_) {
+        std::memset(dest, 0, static_cast<size_t>(samples) * sizeof(int16_t));
+        {
+            std::lock_guard<std::mutex> lb_lock(loopback_mutex_);
+            if (!loopback_output_active_ && (loopback_count_ > 0 || loopback_primed_)) {
+                ResetLoopbackBufferLocked();
+            }
+        }
+        return samples;
+    }
+
+    const size_t total_frames = static_cast<size_t>(samples) / 2;
+    size_t offset = 0;
+    while (offset < total_frames) {
+        const size_t chunk_frames = std::min(total_frames - offset, kMicScratchFrames);
+        esp_err_t ret =
+            esp_codec_dev_read(input_dev_, mic_scratch_.data(), chunk_frames * sizeof(int16_t));
+        if (ret != ESP_CODEC_DEV_OK) {
+            std::memset(dest, 0, static_cast<size_t>(samples) * sizeof(int16_t));
+            return 0;
+        }
+        PopLoopbackAndInterleave(dest + offset * 2, mic_scratch_.data(), chunk_frames);
+        offset += chunk_frames;
+    }
+    if ((samples & 1) != 0) {
+        dest[samples - 1] = 0;
+    }
+    return samples;
+#else
     std::lock_guard<std::mutex> lock(data_if_mutex_);
     if (input_enabled_) {
         esp_err_t ret = esp_codec_dev_read(input_dev_, (void*)dest, samples * sizeof(int16_t));
@@ -236,9 +472,27 @@ int SensecapAudioCodec::Read(int16_t* dest, int samples) {
         std::memset(dest, 0, samples * sizeof(int16_t));
     }
     return samples;
+#endif
 }
 
 int SensecapAudioCodec::Write(const int16_t* data, int samples) {
+#if WATCHER_EXPERIMENTAL_SW_LOOPBACK_AEC
+    {
+        std::lock_guard<std::mutex> out_lock(output_mutex_);
+        if (output_enabled_) {
+            PushLoopbackSamples(data, samples);
+            ESP_ERROR_CHECK_WITHOUT_ABORT(
+                esp_codec_dev_write(output_dev_, (void*)data, samples * sizeof(int16_t)));
+        } else {
+            std::lock_guard<std::mutex> lb_lock(loopback_mutex_);
+            if (loopback_count_ > 0 || loopback_primed_) {
+                ResetLoopbackBufferLocked();
+            }
+        }
+    }
+    RemoteDisplay::GetInstance()->ForwardPcmAudio(data, samples, output_sample_rate_);
+    return samples;
+#else
     {
         std::lock_guard<std::mutex> lock(data_if_mutex_);
         if (output_enabled_) {
@@ -247,4 +501,5 @@ int SensecapAudioCodec::Write(const int16_t* data, int samples) {
     }
     RemoteDisplay::GetInstance()->ForwardPcmAudio(data, samples, output_sample_rate_);
     return samples;
+#endif
 }

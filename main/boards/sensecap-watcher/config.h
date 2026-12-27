@@ -34,7 +34,33 @@
 #define AUDIO_INPUT_SAMPLE_RATE  24000
 #define AUDIO_OUTPUT_SAMPLE_RATE 24000
 
-#define AUDIO_INPUT_REFERENCE    false 
+// Experimental software TX loopback AEC switch (DEFAULT OFF - do not change production default).
+// Stop-loss rule: SenseCAP Watcher has no ES8311 -> ES7243E hardware electrical loopback.
+// If speaker/PA nonlinear distortion prevents real-device AEC from cancelling echo cleanly,
+// keep WATCHER_EXPERIMENTAL_SW_LOOPBACK_AEC=0 and rely on short TTS (<3s) + knob interrupt
+// + server-side AEC instead.
+#ifndef WATCHER_EXPERIMENTAL_SW_LOOPBACK_AEC
+#define WATCHER_EXPERIMENTAL_SW_LOOPBACK_AEC 0
+#endif
+
+// Delay offset (ms) to align software TX loopback reference with DMA + acoustic path latency.
+#ifndef WATCHER_SW_LOOPBACK_DELAY_MS
+#define WATCHER_SW_LOOPBACK_DELAY_MS 20
+#endif
+
+// Linear reference scaling (NUM / DEN) to tune software TX loopback amplitude on hardware.
+#ifndef WATCHER_SW_LOOPBACK_GAIN_NUM
+#define WATCHER_SW_LOOPBACK_GAIN_NUM 1
+#endif
+#ifndef WATCHER_SW_LOOPBACK_GAIN_DEN
+#define WATCHER_SW_LOOPBACK_GAIN_DEN 1
+#endif
+
+#if WATCHER_EXPERIMENTAL_SW_LOOPBACK_AEC
+#define AUDIO_INPUT_REFERENCE    true
+#else
+#define AUDIO_INPUT_REFERENCE    false
+#endif
 
 #define AUDIO_I2S_GPIO_MCLK GPIO_NUM_10
 #define AUDIO_I2S_GPIO_WS   GPIO_NUM_12
