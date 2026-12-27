@@ -212,6 +212,10 @@ def build_preconnect_driver() -> str:
     obj_sm_end = cam_cc.index("if( is_need_wake )", obj_sm_start)
     obj_sm_code = cam_cc[obj_sm_start:obj_sm_end]
 
+    set_vision_mode = extract_block(cam_cc, "void SscmaCamera::SetVisionWakeMode(")
+    pause_inference = extract_block(cam_cc, "void SscmaCamera::PauseInference()")
+    resume_inference = extract_block(cam_cc, "void SscmaCamera::ResumeInference()")
+
     stubs = build_common_stubs(policy)
     return f"""
 {stubs}
@@ -220,6 +224,11 @@ static int g_preconnect_calls = 0;
 static int g_wake_calls = 0;
 static int g_drop_events_calls = 0;
 static std::function<void()> g_on_preconnect;
+
+struct Settings {{
+    Settings(const char*, bool) {{}}
+    void SetInt(const char*, int) {{}}
+}};
 
 struct Application {{
     std::atomic<DeviceState> state{{kDeviceStateIdle}};
@@ -252,8 +261,13 @@ struct VotingStub {{
 
 class FaceRecognition {{
 public:
+    static FaceRecognition& GetInstance() {{
+        static FaceRecognition inst;
+        return inst;
+    }}
     FaceDetectionState state_ = FaceDetectionState::DETECTING;
     bool enabled_ = true;
+    bool familiar_mode_ = false;
     int64_t cooldown_start_time_ = 0;
     int64_t cooldown_duration_us_ = 5000000;
     int64_t last_face_seen_us_ = 0;
@@ -266,6 +280,14 @@ public:
 
     bool NotifyFacePresent();
     void NotifyNoFace();
+    void SetEnabled(bool enabled) {{
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        enabled_ = enabled;
+    }}
+    void SetFamiliarMode(bool enabled) {{
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        familiar_mode_ = enabled;
+    }}
     bool IsEnabled() const {{
         std::lock_guard<std::mutex> lock(state_mutex_);
         return enabled_;
@@ -285,6 +307,13 @@ struct ModelStub {{
 
 struct SscmaCamera {{
     enum DetectionState {{ IDLE, VALIDATING, COOLDOWN }};
+    enum VisionWakeMode {{
+        VISION_OFF = 0,
+        VISION_OBJECT = 1,
+        VISION_FACE = 2,
+        VISION_FACE_DND = 3,
+    }};
+    static constexpr int INFERENCE_PAUSE_TIMEOUT_SEC = 300;
     DetectionState detection_state = IDLE;
     int64_t state_start_time = 0;
     int64_t last_detected_time = 0;
@@ -293,15 +322,30 @@ struct SscmaCamera {{
     std::atomic<int> detect_invoke_interval_sec{{5}};
     std::atomic<int> inference_en{{1}};
     std::atomic<bool> face_recognition_en_{{true}};
+    std::atomic<bool> face_model_available_{{true}};
     std::atomic<bool> single_shot_pending_{{false}};
     std::atomic<bool> capture_in_progress_{{false}};
     std::atomic<bool> inference_paused_{{false}};
+    std::atomic<int64_t> inference_paused_at_{{0}};
+    std::atomic<bool> sscma_restarted_{{false}};
+    std::atomic<bool> himax_face_warm_{{false}};
+    bool paused_inference_en_ = false;
+    bool paused_face_recognition_en_ = false;
+    std::mutex pause_state_mutex_;
     watcher_preconnect::ObjectPreconnectArmer object_preconnect_armer_;
+    std::atomic<bool> object_preconnect_armer_reset_pending_{{false}};
     ModelStub* model = nullptr;
     int model_class_cnt = 0;
 
     static void SetDropEvents(bool) {{ ++g_drop_events_calls; }}
+    void SetVisionWakeMode(int mode);
+    void PauseInference();
+    void ResumeInference();
 }};
+
+{set_vision_mode}
+{pause_inference}
+{resume_inference}
 
 static void RunFaceFrame(SscmaCamera* self, FaceRecognition& face_rec, int face_count) {{
     if (face_count > 0) {{
@@ -555,9 +599,21 @@ int main() {{
         check_blocked([](SscmaCamera& c) {{ c.inference_paused_.store(true); }});
         check_blocked([](SscmaCamera& c) {{ c.inference_en.store(0); }});
 
-        // 23 KB blocked and logs once with actual free & threshold
-        check_blocked([](SscmaCamera&) {{ g_free_internal_sram.store(23 * 1024); }});
+        // 23 KB blocked and logs once with actual free & threshold; staying in
+        // VALIDATING must NOT emit additional skip logs.
+        ResetGlobals();
         {{
+            SscmaCamera low_sram_cam;
+            low_sram_cam.model = &model;
+            low_sram_cam.model_class_cnt = 1;
+            g_free_internal_sram.store(23 * 1024);
+            RunObjectFrame(&low_sram_cam, true, 0);
+            assert(g_preconnect_calls == 0);
+            assert(low_sram_cam.object_preconnect_armer_.armed);
+            g_now_us.fetch_add(200000);
+            RunObjectFrame(&low_sram_cam, true, 0);
+            g_now_us.fetch_add(200000);
+            RunObjectFrame(&low_sram_cam, true, 0);
             int skip_logs = 0;
             for (const auto& line : g_info_logs) {{
                 if (line.find("Skip object preconnect: low internal SRAM") != std::string::npos) {{
@@ -579,9 +635,136 @@ int main() {{
         g_free_internal_sram.store(24 * 1024);
         RunObjectFrame(&cam, true, 0);
         assert(g_preconnect_calls == 1);
+        assert(!cam.object_preconnect_armer_.armed);
         for (const auto& line : g_info_logs) {{
             assert(line.find("Skip object preconnect") == std::string::npos);
         }}
+    }}
+
+    // 3b. Arming must NOT be consumed by non-human target, low SRAM, or non-Idle
+    {{
+        // Cat first, then person -> person still preconnects!
+        ResetGlobals();
+        ModelStub model;
+        model.classes[0] = "person";
+        model.classes[1] = "cat";
+        SscmaCamera cam;
+        cam.model = &model;
+        cam.model_class_cnt = 2;
+
+        assert(!RunObjectFrame(&cam, true, 1));  // cat -> IDLE->VALIDATING
+        assert(g_preconnect_calls == 0);
+        assert(cam.object_preconnect_armer_.armed);
+
+        // Cat leaves (>1s debounce) back to IDLE, then person arrives (<10s later)
+        g_now_us.fetch_add(1200000);
+        assert(!RunObjectFrame(&cam, false, 1));
+        assert(cam.detection_state == SscmaCamera::IDLE);
+        g_now_us.fetch_add(200000);
+        assert(!RunObjectFrame(&cam, true, 0));  // person -> must preconnect!
+        assert(g_preconnect_calls == 1);
+        assert(!cam.object_preconnect_armer_.armed);
+    }}
+    {{
+        // 23KB skips without consuming arming; once memory recovers to 32KB,
+        // the next IDLE->VALIDATING preconnects!
+        ResetGlobals();
+        ModelStub model;
+        model.classes[0] = "person";
+        SscmaCamera cam;
+        cam.model = &model;
+        cam.model_class_cnt = 1;
+
+        g_free_internal_sram.store(23 * 1024);
+        assert(!RunObjectFrame(&cam, true, 0));
+        assert(g_preconnect_calls == 0);
+        assert(cam.object_preconnect_armer_.armed);
+
+        g_now_us.fetch_add(1200000);
+        assert(!RunObjectFrame(&cam, false, 0));
+        assert(cam.detection_state == SscmaCamera::IDLE);
+        g_free_internal_sram.store(32 * 1024);
+        g_now_us.fetch_add(200000);
+        assert(!RunObjectFrame(&cam, true, 0));
+        assert(g_preconnect_calls == 1);
+        assert(!cam.object_preconnect_armer_.armed);
+    }}
+    {{
+        // Mode 1 triggers once -> switch to 0 -> switch back to 1 -> first arrival preconnects!
+        // Mode 1 triggers once -> switch to 2 -> switch back to 1 -> first arrival preconnects!
+        for (int other_mode : {{SscmaCamera::VISION_OFF, SscmaCamera::VISION_FACE}}) {{
+            ResetGlobals();
+            ModelStub model;
+            model.classes[0] = "person";
+            SscmaCamera cam;
+            cam.model = &model;
+            cam.model_class_cnt = 1;
+            cam.SetVisionWakeMode(SscmaCamera::VISION_OBJECT);
+
+            assert(!RunObjectFrame(&cam, true, 0));
+            assert(g_preconnect_calls == 1);
+            assert(!cam.object_preconnect_armer_.armed);
+
+            cam.SetVisionWakeMode(other_mode);
+            cam.SetVisionWakeMode(SscmaCamera::VISION_OBJECT);
+            cam.detection_state = SscmaCamera::IDLE;
+
+            g_now_us.fetch_add(200000);
+            assert(!RunObjectFrame(&cam, true, 0));
+            assert(g_preconnect_calls == 2);
+        }}
+    }}
+    {{
+        // Temporary capture or PauseInference/ResumeInference must NOT reset arming:
+        // a person continuously present does NOT trigger preconnect again.
+        ResetGlobals();
+        ModelStub model;
+        model.classes[0] = "person";
+        SscmaCamera cam;
+        cam.model = &model;
+        cam.model_class_cnt = 1;
+        cam.SetVisionWakeMode(SscmaCamera::VISION_OBJECT);
+
+        assert(!RunObjectFrame(&cam, true, 0));
+        assert(g_preconnect_calls == 1);
+        assert(!cam.object_preconnect_armer_.armed);
+
+        // Simulate photo capture completing while person stays
+        cam.capture_in_progress_.store(true);
+        g_now_us.fetch_add(1500000);
+        cam.capture_in_progress_.store(false);
+        cam.detection_state = SscmaCamera::IDLE;
+        assert(!RunObjectFrame(&cam, true, 0));
+        assert(g_preconnect_calls == 1);
+
+        // Simulate PauseInference / ResumeInference (no frames during pause)
+        cam.PauseInference();
+        g_now_us.fetch_add(30LL * 1000000);
+        cam.ResumeInference();
+        cam.detection_state = SscmaCamera::IDLE;
+        assert(!RunObjectFrame(&cam, true, 0));
+        assert(g_preconnect_calls == 1);
+    }}
+    {{
+        // Concurrent SetVisionWakeMode reset request vs on_event (TSan check)
+        ResetGlobals();
+        ModelStub model;
+        model.classes[0] = "person";
+        SscmaCamera cam;
+        cam.model = &model;
+        cam.model_class_cnt = 1;
+        std::atomic<bool> stop{{false}};
+        std::thread switcher([&]() {{
+            for (int i = 0; i < 200; ++i) {{
+                cam.SetVisionWakeMode((i & 1) ? SscmaCamera::VISION_OBJECT : SscmaCamera::VISION_OFF);
+            }}
+            stop.store(true, std::memory_order_release);
+        }});
+        while (!stop.load(std::memory_order_acquire)) {{
+            g_now_us.fetch_add(500000, std::memory_order_relaxed);
+            RunObjectFrame(&cam, true, 0);
+        }}
+        switcher.join();
     }}
 
     // 4. Face path: rising edge once, stay past 30s no retrigger, single miss debounced,

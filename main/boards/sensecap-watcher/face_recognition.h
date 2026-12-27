@@ -185,26 +185,26 @@ inline bool ShouldPreconnectOnFaceEdge(bool face_rising_edge, const PreconnectGa
 
 // Re-arm debounce for object-path speculative preconnect only (does NOT affect
 // IDLE/VALIDATING/COOLDOWN wake behavior). Armed at boot so the first target
-// appearance may preconnect immediately; after that, re-arming requires
-// observing continuous no-target frames spanning at least rearm_absent_us.
-// Frame-stream gaps larger than max_frame_gap_us (pause/conversation) reset the
-// absence timer and never count as observed absence.
+// appearance may preconnect immediately; the caller calls Consume() ONLY when
+// PreconnectAudioChannel() is actually invoked. After Consume(), re-arming
+// requires observing continuous no-target frames spanning at least
+// rearm_absent_us. Frame-stream gaps larger than max_frame_gap_us
+// (pause/conversation) reset the absence timer and never count as absence.
+// Owned and mutated solely by the SSCMA on_event task.
 struct ObjectPreconnectArmer {
     bool armed = true;
     bool absence_active = false;
     int64_t absence_start_us = 0;
     int64_t last_no_target_us = 0;
 
-    bool OnFrame(bool is_object_detected, bool entered_validating, int64_t now_us,
+    // Updates absence tracking and reports whether preconnect is currently armed.
+    // Does NOT consume the armed state — call Consume() only after all gates pass.
+    bool OnFrame(bool is_object_detected, int64_t now_us,
                  int64_t rearm_absent_us = kObjectPreconnectRearmAbsentUs,
                  int64_t max_frame_gap_us = kObjectAbsenceFrameGapResetUs) {
         if (is_object_detected) {
             absence_active = false;
-            if (entered_validating && armed) {
-                armed = false;
-                return true;
-            }
-            return false;
+            return armed;
         }
         if (!armed) {
             if (!absence_active || (now_us - last_no_target_us) > max_frame_gap_us) {
@@ -216,7 +216,13 @@ struct ObjectPreconnectArmer {
             }
             last_no_target_us = now_us;
         }
-        return false;
+        return armed;
+    }
+
+    // Consume the armed token after PreconnectAudioChannel() is triggered.
+    void Consume() {
+        armed = false;
+        absence_active = false;
     }
 
     void Reset() {
