@@ -8,16 +8,18 @@
 
 #include <string>
 #include <mutex>
-#include <atomic>
 #include <deque>
 #include <memory>
 #include <functional>
+#include <cstdint>
+#include <vector>
 
 #include "protocol.h"
 #include "ota.h"
 #include "audio_service.h"
 #include "device_state.h"
 #include "device_state_machine.h"
+#include "notify/notify_player.h"
 
 // Main event bits
 #define MAIN_EVENT_SCHEDULE             (1 << 0)
@@ -34,7 +36,7 @@
 #define MAIN_EVENT_STOP_LISTENING       (1 << 11)
 #define MAIN_EVENT_STATE_CHANGED        (1 << 12)
 #define MAIN_EVENT_PLAYBACK_DRAINED     (1 << 13)
-
+#define MAIN_EVENT_STARTUP_HINT_TIMEOUT (1 << 14)
 
 enum AecMode {
     kAecOff,
@@ -116,11 +118,7 @@ public:
     AecMode GetAecMode() const { return aec_mode_; }
     void PlaySound(const std::string_view& sound);
     AudioService& GetAudioService() { return audio_service_; }
-
-    // Opus audio forward callback (for remote display etc.)
-    using OpusForwardCallback = std::function<void(const std::vector<uint8_t>& opus_data, int sample_rate, int frame_duration)>;
-    void SetOpusForwardCallback(OpusForwardCallback callback) { opus_forward_callback_ = callback; }
-
+    
     /**
      * Reset protocol resources (thread-safe)
      * Can be called from any task to release resources allocated after network connected
@@ -137,44 +135,29 @@ private:
     std::unique_ptr<Protocol> protocol_;
     EventGroupHandle_t event_group_ = nullptr;
     esp_timer_handle_t clock_timer_handle_ = nullptr;
+    esp_timer_handle_t startup_wake_word_hint_timer_ = nullptr;
     DeviceStateMachine state_machine_;
     ListeningMode listening_mode_ = kListeningModeAutoStop;
     AecMode aec_mode_ = kAecOff;
     std::string last_error_message_;
+    std::string startup_wake_word_hint_message_;
     AudioService audio_service_;
+    NotifyPlayer notify_player_;
+    uint32_t notification_playback_id_ = 0;
     std::unique_ptr<Ota> ota_;
 
     std::function<void(const std::string&)> mcp_broadcast_callback_;
 
     bool has_server_time_ = false;
+    bool startup_completed_ = false;
+    bool pending_startup_wake_word_hint_ = false;
     bool aborted_ = false;
     bool assets_version_checked_ = false;
     bool play_popup_on_listening_ = false;  // Flag to play popup sound after state changes to listening
     bool pending_listening_start_ = false;  // Waiting for playback to drain before starting listening (auto mode)
     int clock_ticks_ = 0;
-    std::atomic<int64_t> last_incoming_audio_time_{0};  // Track last audio/TTS data while speaking
-    OpusForwardCallback opus_forward_callback_;
     TaskHandle_t activation_task_handle_ = nullptr;
 
-    // MQTT/UDP uplink health probe: MQTT carries audio over raw UDP, which
-    // some networks silently drop. If voiced audio is repeatedly sent during
-    // listening but no STT ever comes back, fall back to WebSocket (TCP).
-    bool udp_probe_active_ = false;      // probing current MQTT protocol
-    bool listen_had_stt_ = false;        // an "stt" message arrived this segment
-    int listen_voice_packets_ = 0;       // packets sent while VAD detects voice
-    int udp_uplink_strikes_ = 0;         // consecutive voiced segments without STT
-
-    // The fallback is remembered per network (a network that blackholes UDP says
-    // nothing about the next one) and expires after a number of boots, so a
-    // network that got repaired is retried instead of being locked out forever.
-    // Repeated failures on the same network double the wait, up to the cap.
-    static constexpr int kWsFallbackInitialBoots = 10;
-    static constexpr int kWsFallbackMaxBoots = 200;
-
-    std::string UplinkFallbackKey();
-    bool EvaluateUplinkProbe();
-    void FallbackToWebsocket();
-    void SetupProtocolCallbacks();
 
     // Event handlers
     void HandleStateChangedEvent();
@@ -190,6 +173,11 @@ private:
     void ContinueWakeWordInvoke(const std::string& wake_word);
     void StartListeningAudio();
     void ConfigureWakeWordForListening();
+    void ShowStartupWakeWordHint();
+    void HideStartupWakeWordHint();
+    void StartNotification(std::string audio_url, std::vector<NotifySubtitle> subtitles);
+    void StopNotification();
+    void HandleNotificationFinished(uint32_t playback_id, bool success);
 
     // Activation task (runs in background)
     void ActivationTask();

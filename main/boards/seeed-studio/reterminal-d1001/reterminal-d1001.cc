@@ -1,11 +1,14 @@
 #include "wifi_board.h"
 
 #include "application.h"
+#include "assets.h"
+#include "assets/lang_config.h"
 #include "button.h"
 #include "config.h"
 #include "display/lcd_display.h"
+#include "display/lvgl_display/lvgl_font.h"
 #include "esp_lcd_touch_gsl3670.h"
-#include "esp_video.h"
+#include "d1001_camera.h"
 #include "lcd_init_cmds.h"
 #include "reterminal_d1001_audio_codec.h"
 #include "reterminal_d1001_expander.h"
@@ -19,6 +22,7 @@
 #include "power_save_timer.h"
 #include "settings.h"
 
+#include <atomic>
 #include <driver/i2c_master.h>
 #include <esp_lcd_jd9365.h>
 #include <esp_lcd_mipi_dsi.h>
@@ -28,13 +32,18 @@
 
 #include <esp_log.h>
 #include <esp_lvgl_port.h>
+#include <esp_wifi.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#include <freertos/semphr.h>
 #include <material_symbols.h>
+#include <nvs.h>
 #include <ssid_manager.h>
 #include <wifi_manager.h>
 
+#include <algorithm>
 #include <memory>
+#include <mutex>
 #include <string>
 
 #define TAG "ReTerminalD1001"
@@ -115,6 +124,10 @@ public:
         lv_obj_remove_flag(network_hotspot_, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_add_flag(network_hotspot_, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_add_event_cb(network_hotspot_, OnNetworkClicked, LV_EVENT_CLICKED, this);
+        lv_obj_add_event_cb(network_hotspot_, OnStatusGesture, LV_EVENT_ALL, this);
+        // Pulling down anywhere on the status strip opens the settings overlay,
+        // so the entry no longer depends on hitting the small network hotspot.
+        lv_obj_add_event_cb(status_bar_, OnStatusGesture, LV_EVENT_ALL, this);
 
         status_actions_ = lv_obj_create(status_bar_);
         lv_obj_remove_style_all(status_actions_);
@@ -131,13 +144,25 @@ public:
         // glyphs top-aligned, so a top alignment lands the glyphs on the same
         // horizontal line as the network label in the top bar.
         lv_obj_align(status_actions_, LV_ALIGN_TOP_LEFT, hotspot_width, 0);
+        lv_obj_add_event_cb(status_actions_, OnStatusGesture, LV_EVENT_ALL, this);
 
-        rotation_icon_ = CreateStatusIcon(MATERIAL_SYMBOLS_REPEAT, OnRotationClicked);
+        settings_icon_ = CreateStatusIcon(MATERIAL_SYMBOLS_SETTINGS, OnSettingsClicked);
         volume_icon_ = CreateStatusIcon(MATERIAL_SYMBOLS_VOLUME_UP, OnVolumeClicked);
         face_icon_ = CreateStatusIcon(MATERIAL_SYMBOLS_PERSON, OnFaceClicked);
-        {
-            Settings settings("face", false);
-            ApplyFaceIconState(settings.GetInt("mode", 0));
+        ApplyFaceIconState(0);
+
+        // Apply pre-flashed CJK text font from assets partition after SetupUI() has
+        // populated screen and container widgets, avoiding uninitialized widget styling.
+        auto& assets = Assets::GetInstance();
+        if (assets.partition_valid()) {
+            void* font_ptr = nullptr;
+            size_t font_size = 0;
+            if (assets.GetAssetData("font_noto_sans_common_30_4.bin", font_ptr, font_size)) {
+                auto text_font = std::make_shared<LvglCBinFont>(font_ptr);
+                if (text_font->font() != nullptr && SetTextFont(text_font)) {
+                    ESP_LOGI(TAG, "Boot CJK font (font_noto_sans_common_30_4.bin) loaded successfully");
+                }
+            }
         }
     }
 
@@ -148,13 +173,10 @@ public:
         // The theme reload frees the previous fonts, so both entries are
         // re-pointed at the new ones before anything can draw with a dangling
         // pointer.
-        ApplyStatusIconStyle(rotation_icon_);
+        ApplyStatusIconStyle(settings_icon_);
         ApplyStatusIconStyle(volume_icon_);
         ApplyStatusIconStyle(face_icon_);
-        {
-            Settings settings("face", false);
-            ApplyFaceIconState(settings.GetInt("mode", 0));
-        }
+        ApplyFaceIconState(current_face_mode_);
         if (on_theme_changed_) {
             on_theme_changed_();
         }
@@ -206,13 +228,15 @@ public:
     // 0 = off (dimmed), 1 = detect-wake (full text color), 2 = recognize-wake
     // (accent).
     void ApplyFaceIconState(int mode) {
+        DisplayLockGuard lock(this);
+        current_face_mode_ = mode;
         if (face_icon_ == nullptr) {
             return;
         }
         ApplyStatusIconStyle(face_icon_);
         lv_obj_set_style_text_opa(face_icon_, mode == 0 ? LV_OPA_40 : LV_OPA_COVER, 0);
         if (mode == 2) {
-            lv_obj_set_style_text_color(face_icon_, kAccentColor(), 0);
+            lv_obj_set_style_text_color(face_icon_, kAccentTextColor(), 0);
         }
     }
 
@@ -228,6 +252,10 @@ private:
     // neighboring pads overlapped, which made the rotation entry lose most
     // taps to the volume entry or the Wi-Fi hotspot.
     static constexpr int kStatusIconTouchWidth = 48;
+    // A pull that travels this far down, while staying mostly vertical, opens
+    // the overlay. Fired while the finger is still down so the release does
+    // not also dispatch the underlying button's click.
+    static constexpr int kPullOpenDistance = 40;
 
     static void SetHidden(lv_obj_t* obj, bool hidden) {
         if (obj == nullptr) {
@@ -244,11 +272,19 @@ private:
         lv_obj_t* button = lv_obj_create(status_actions_);
         lv_obj_remove_style_all(button);
         lv_obj_set_size(button, kStatusIconTouchWidth, kStatusBarTouchHeight);
+        lv_obj_set_style_radius(button, 16, 0);
         lv_obj_set_style_bg_opa(button, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_bg_color(button, lv_color_mix(kAccentColor(), ScreenBackgroundColor(), 42),
+                                  LV_STATE_PRESSED);
+        lv_obj_set_style_bg_opa(button, LV_OPA_40, LV_STATE_PRESSED);
+        lv_obj_set_style_transform_pivot_x(button, LV_PCT(50), 0);
+        lv_obj_set_style_transform_pivot_y(button, LV_PCT(50), 0);
+        lv_obj_set_style_transform_scale(button, 250, LV_STATE_PRESSED);
         lv_obj_set_scrollbar_mode(button, LV_SCROLLBAR_MODE_OFF);
         lv_obj_remove_flag(button, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_add_flag(button, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_add_event_cb(button, callback, LV_EVENT_CLICKED, this);
+        lv_obj_add_event_cb(button, OnStatusGesture, LV_EVENT_ALL, this);
 
         lv_obj_t* label = lv_label_create(button);
         lv_label_set_text(label, glyph);
@@ -272,14 +308,30 @@ private:
         if (theme != nullptr) {
             lv_obj_set_style_text_color(label, theme->text_color(), 0);
         }
-        lv_obj_set_style_text_color(label, kAccentColor(), LV_STATE_PRESSED);
+        lv_obj_set_style_text_color(label, kAccentTextColor(), LV_STATE_PRESSED);
     }
 
-    // Same accent as the settings overlay's primary actions (#2F6BFF).
-    static lv_color_t kAccentColor() { return lv_color_hex(0x2F6BFF); }
+    static lv_color_t ScreenBackgroundColor() {
+        return lv_obj_get_style_bg_color(lv_screen_active(), LV_PART_MAIN);
+    }
+
+    // SenseCraft green, shared with the settings overlay.
+    static lv_color_t kAccentColor() { return lv_color_hex(0x8CC020); }
+
+    // Small accent glyphs need the deeper green on the light theme to keep
+    // their contrast; the filled green surfaces keep using kAccentColor().
+    static lv_color_t kAccentTextColor() {
+        return lv_color_brightness(ScreenBackgroundColor()) > 128
+                   ? lv_color_hex(0x3B5A11)
+                   : kAccentColor();
+    }
 
     static void OnNetworkClicked(lv_event_t* event) {
         Dispatch(event, SettingsPage::Wifi);
+    }
+
+    static void OnSettingsClicked(lv_event_t* event) {
+        Dispatch(event, SettingsPage::Display);
     }
 
     static void OnRotationClicked(lv_event_t* event) {
@@ -302,14 +354,87 @@ private:
         }
     }
 
+    // The status strip is only 48 px tall, so a pull-down swipe is detected
+    // both through LVGL's gesture event and through the raw press delta. The
+    // delta is evaluated while the finger is still down: calling
+    // lv_indev_wait_release() from RELEASED is too late to suppress the click
+    // that LVGL emits right after it, so a pull that started on an entry would
+    // also fire that entry's action.
+    static void OnStatusGesture(lv_event_t* event) {
+        auto* self = static_cast<ReTerminalD1001Display*>(lv_event_get_user_data(event));
+        if (self == nullptr) {
+            return;
+        }
+        lv_event_code_t code = lv_event_get_code(event);
+        lv_indev_t* indev = lv_indev_active();
+
+        if (code == LV_EVENT_GESTURE) {
+            if (indev != nullptr && lv_indev_get_gesture_dir(indev) == LV_DIR_BOTTOM) {
+                self->gesture_tracking_ = false;
+                lv_indev_wait_release(indev);
+                Dispatch(event, SettingsPage::Display);
+            }
+            return;
+        }
+        if (code == LV_EVENT_PRESSED) {
+            if (indev != nullptr) {
+                lv_indev_get_point(indev, &self->gesture_start_);
+                self->gesture_tracking_ = true;
+            }
+            return;
+        }
+        if (code == LV_EVENT_PRESS_LOST || code == LV_EVENT_INDEV_RESET ||
+            code == LV_EVENT_SCROLL_BEGIN) {
+            self->gesture_tracking_ = false;
+            return;
+        }
+        if (code == LV_EVENT_PRESSING && self->gesture_tracking_ && indev != nullptr) {
+            lv_point_t pos;
+            lv_indev_get_point(indev, &pos);
+            int dx = pos.x - self->gesture_start_.x;
+            int dy = pos.y - self->gesture_start_.y;
+            int adx = dx < 0 ? -dx : dx;
+            // A deliberate downward pull: mostly vertical and past the
+            // threshold. Scaling by 1.5 keeps a diagonal scroll from opening
+            // the overlay.
+            if (dy >= kPullOpenDistance && dy * 2 > adx * 3) {
+                self->gesture_tracking_ = false;
+                lv_indev_wait_release(indev);
+                Dispatch(event, SettingsPage::Display);
+            }
+            return;
+        }
+        if (code == LV_EVENT_RELEASED && self->gesture_tracking_) {
+            self->gesture_tracking_ = false;
+            if (indev == nullptr) {
+                return;
+            }
+            lv_point_t end;
+            lv_indev_get_point(indev, &end);
+            int dx = end.x - self->gesture_start_.x;
+            int dy = end.y - self->gesture_start_.y;
+            int adx = dx < 0 ? -dx : dx;
+            // Fallback for firmwares where PRESSING is not emitted for a short
+            // pull. wait_release cannot cancel this release's click, but the
+            // overlay's own IsOpen() guard keeps the page that was opened here.
+            if (dy >= kPullOpenDistance && dy * 2 > adx * 3) {
+                lv_indev_wait_release(indev);
+                Dispatch(event, SettingsPage::Wifi);
+            }
+        }
+    }
+
     OpenSettingsCallback open_settings_;
     std::function<int()> face_toggle_;
     std::function<void()> on_theme_changed_;
     lv_obj_t* network_hotspot_ = nullptr;
     lv_obj_t* status_actions_ = nullptr;
-    lv_obj_t* rotation_icon_ = nullptr;
+    lv_obj_t* settings_icon_ = nullptr;
     lv_obj_t* volume_icon_ = nullptr;
     lv_obj_t* face_icon_ = nullptr;
+    int current_face_mode_ = 0;
+    lv_point_t gesture_start_ = {};
+    bool gesture_tracking_ = false;
 };
 
 class ReTerminalD1001Board : public WifiBoard {
@@ -325,9 +450,14 @@ private:
     PowerSaveTimer* power_save_timer_ = nullptr;
     i2c_master_bus_handle_t touch_i2c_bus_ = nullptr;
     gsl3670_driver_config_t touch_driver_config_ = {};
-    EspVideo* camera_ = nullptr;
-    bool powering_off_ = false;
+    D1001Camera* camera_ = nullptr;
+    std::atomic<bool> powering_off_{false};
     bool power_off_armed_ = false;
+
+    std::mutex wifi_op_mutex_;
+    std::atomic<bool> suppress_config_exit_reconnect_{false};
+    std::atomic<bool> wifi_restore_pending_{false};
+    bool wifi_interrupted_by_settings_ = false;
 
     void EnableDsiPhyPower() {
         // The MIPI DSI PHY is fed by LDO3; without it the PHY stays in the
@@ -456,8 +586,8 @@ private:
         };
 
         esp_lcd_touch_config_t touch_config = {
-            .x_max = DISPLAY_WIDTH,
-            .y_max = DISPLAY_HEIGHT,
+            .x_max = DISPLAY_WIDTH - 1,
+            .y_max = DISPLAY_HEIGHT - 1,
             .rst_gpio_num = GPIO_NUM_NC,
             .int_gpio_num = GPIO_NUM_NC,  // the BSP polls the controller
             .levels =
@@ -492,11 +622,9 @@ private:
             ESP_LOGE(TAG, "Failed to register the touch panel with LVGL");
             return;
         }
-        // The GSL3670 is polled and jitters a few pixels; a slightly raised
-        // scroll threshold keeps taps on list rows from turning into scrolls.
-        // 24 made scrolling feel laggy (a finger had to travel 24px before
-        // anything moved); 12 still absorbs the jitter.
-        lv_indev_set_scroll_limit(indev, 12);
+        // The GSL3670 is polled; a scroll threshold of 18 absorbs finger jitter
+        // on taps without turning them into unwanted scroll gestures.
+        lv_indev_set_scroll_limit(indev, 18);
         // Poll the touch controller more often than the 30ms default so drags
         // track the finger.
         lv_timer_t* read_timer = lv_indev_get_read_timer(indev);
@@ -516,22 +644,290 @@ private:
         ESP_LOGI(TAG, "Touch panel initialized");
     }
 
+    void ClearCoprocessorStaConfig() {
+        // ESP32-C6 factory esp-hosted 2.3.0 auto-connects to whatever STA
+        // config remains in C6 NVS on WIFI_EVENT_STA_START, which causes
+        // esp_wifi_scan_start() on P4 to fail with ESP_ERR_WIFI_STATE (0x3006)
+        // and leaves WifiStation permanently stuck without starting its retry
+        // timer. Clearing STA config before starting STA prevents that.
+        esp_wifi_disconnect();
+        esp_wifi_set_mode(WIFI_MODE_STA);
+        wifi_config_t empty_sta_cfg = {};
+        esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &empty_sta_cfg);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "ClearCoprocessorStaConfig failed: %s", esp_err_to_name(err));
+        }
+    }
+
+    void StopConfigApSilently() {
+        struct SuppressGuard {
+            std::atomic<bool>& flag;
+            SuppressGuard(std::atomic<bool>& f) : flag(f) { flag.store(true); }
+            ~SuppressGuard() { flag.store(false); }
+        } guard(suppress_config_exit_reconnect_);
+        WifiManager::GetInstance().StopConfigAp();
+        in_config_mode_ = false;
+    }
+
+    bool ScanWifiNetworks(uint32_t generation, std::vector<WifiScanItem>& out_networks,
+                          std::string& out_error) {
+        std::lock_guard<std::mutex> lock(wifi_op_mutex_);
+        if (settings_ui_ != nullptr && settings_ui_->IsScanCancelled(generation)) {
+            return false;
+        }
+        if (Application::GetInstance().GetDeviceState() == kDeviceStateUpgrading) {
+            out_error = "正在升级固件，请稍候";
+            return false;
+        }
+
+        if (connect_timer_ != nullptr) {
+            esp_timer_stop(connect_timer_);
+        }
+        wifi_interrupted_by_settings_ = true;
+
+        auto& wifi_manager = WifiManager::GetInstance();
+        if (!wifi_manager.IsInitialized()) {
+            ESP_LOGE(TAG, "Wi-Fi driver not initialized yet");
+            out_error = "Wi-Fi 尚未就绪";
+            return false;
+        }
+        if (wifi_manager.IsConfigMode()) {
+            StopConfigApSilently();
+        }
+        wifi_manager.StopStation();
+
+        // Ensure a default STA netif exists while scanning (WifiStation::Stop()
+        // destroys it), and tear down any temporary netif we created on exit so
+        // WifiStation::Start() does not leak a duplicate WIFI_STA_DEF handle.
+        esp_netif_t* temp_sta_netif = nullptr;
+        if (esp_netif_get_handle_from_ifkey("WIFI_STA_DEF") == nullptr &&
+            esp_netif_get_handle_from_ifkey("WIFI_STA_RMT") == nullptr) {
+            temp_sta_netif = esp_netif_create_default_wifi_sta();
+        }
+
+        // RAII guard ensuring Wi-Fi is stopped (if started) and any temporary
+        // STA netif is destroyed on every exit path.
+        struct WifiScanCleanupGuard {
+            bool wifi_started = false;
+            esp_netif_t* temp_netif = nullptr;
+            ~WifiScanCleanupGuard() {
+                if (wifi_started) {
+                    esp_wifi_scan_stop();
+                    esp_wifi_stop();
+                }
+                if (temp_netif != nullptr) {
+                    esp_netif_destroy_default_wifi(temp_netif);
+                }
+            }
+        } cleanup_guard{false, temp_sta_netif};
+
+        // Clear any stale STA config on the ESP32-C6 coprocessor so it cannot
+        // auto-connect to an old/factory SSID on WIFI_EVENT_STA_START and
+        // abort our scan with 0 APs or ESP_ERR_WIFI_STATE (0x3006).
+        ClearCoprocessorStaConfig();
+
+        esp_err_t err = esp_wifi_set_mode(WIFI_MODE_STA);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "esp_wifi_set_mode failed: %s", esp_err_to_name(err));
+            out_error = esp_err_to_name(err);
+            return false;
+        }
+
+        err = esp_wifi_start();
+        if (err != ESP_OK && err != ESP_ERR_WIFI_STATE) {
+            ESP_LOGE(TAG, "esp_wifi_start failed: %s", esp_err_to_name(err));
+            out_error = esp_err_to_name(err);
+            return false;
+        }
+        cleanup_guard.wifi_started = true;
+
+        // Give C6 a brief window to finish STA_START and explicitly cancel any
+        // in-progress connect/scan before starting our blocking scan.
+        vTaskDelay(pdMS_TO_TICKS(200));
+        esp_wifi_disconnect();
+        esp_wifi_scan_stop();
+
+        if (settings_ui_ != nullptr && settings_ui_->IsScanCancelled(generation)) {
+            return false;
+        }
+
+        wifi_scan_config_t scan_cfg = {};
+        scan_cfg.show_hidden = false;
+        scan_cfg.scan_type = WIFI_SCAN_TYPE_ACTIVE;
+        scan_cfg.scan_time.active.min = 100;
+        scan_cfg.scan_time.active.max = 300;
+
+        auto run_blocking_scan = [&](const wifi_scan_config_t* cfg) -> esp_err_t {
+            esp_err_t res = ESP_FAIL;
+            for (int retry = 0; retry < 5; retry++) {
+                if (settings_ui_ != nullptr && settings_ui_->IsScanCancelled(generation)) {
+                    return ESP_ERR_INVALID_STATE;
+                }
+                res = esp_wifi_scan_start(cfg, true);
+                if (res == ESP_ERR_WIFI_NOT_STARTED) {
+                    vTaskDelay(pdMS_TO_TICKS(200));
+                    continue;
+                }
+                if (res == ESP_ERR_WIFI_STATE) {
+                    ESP_LOGW(TAG, "Scan busy (ESP_ERR_WIFI_STATE), disconnecting and retrying (%d/5)",
+                             retry + 1);
+                    esp_wifi_disconnect();
+                    esp_wifi_scan_stop();
+                    vTaskDelay(pdMS_TO_TICKS(500));
+                    continue;
+                }
+                break;
+            }
+            return res;
+        };
+
+        esp_err_t scan_err = run_blocking_scan(&scan_cfg);
+        if (settings_ui_ != nullptr && settings_ui_->IsScanCancelled(generation)) {
+            return false;
+        }
+        if (scan_err != ESP_OK) {
+            ESP_LOGE(TAG, "esp_wifi_scan_start failed: %s", esp_err_to_name(scan_err));
+            out_error = esp_err_to_name(scan_err);
+            return false;
+        }
+
+        uint16_t ap_count = 0;
+        scan_err = esp_wifi_scan_get_ap_num(&ap_count);
+        if (scan_err == ESP_OK && ap_count == 0 &&
+            (settings_ui_ == nullptr || !settings_ui_->IsScanCancelled(generation))) {
+            ESP_LOGW(TAG, "Active scan returned 0 APs; retrying with default scan config");
+            esp_err_t fallback_err = run_blocking_scan(nullptr);
+            if (settings_ui_ != nullptr && settings_ui_->IsScanCancelled(generation)) {
+                return false;
+            }
+            if (fallback_err == ESP_OK) {
+                scan_err = esp_wifi_scan_get_ap_num(&ap_count);
+            } else {
+                ESP_LOGW(TAG, "Fallback default scan failed: %s", esp_err_to_name(fallback_err));
+            }
+        }
+        if (scan_err == ESP_OK && ap_count > 0) {
+            constexpr uint16_t kMaxScan = 32;
+            uint16_t wanted = std::min<uint16_t>(ap_count, kMaxScan);
+            std::vector<wifi_ap_record_t> records(wanted);
+            scan_err = esp_wifi_scan_get_ap_records(&wanted, records.data());
+            if (scan_err == ESP_OK) {
+                for (uint16_t i = 0; i < wanted; i++) {
+                    size_t ssid_len =
+                        strnlen(reinterpret_cast<const char*>(records[i].ssid), sizeof(records[i].ssid));
+                    if (ssid_len == 0) {
+                        continue;
+                    }
+                    std::string ssid(reinterpret_cast<const char*>(records[i].ssid), ssid_len);
+                    WifiScanItem item;
+                    item.ssid = ssid;
+                    item.rssi = records[i].rssi;
+                    item.encrypted = (records[i].authmode != WIFI_AUTH_OPEN);
+                    item.channel = records[i].primary;
+
+                    bool found = false;
+                    for (auto& existing : out_networks) {
+                        if (existing.ssid == ssid) {
+                            if (item.rssi > existing.rssi) {
+                                existing.rssi = item.rssi;
+                                existing.channel = item.channel;
+                            }
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) {
+                        out_networks.push_back(item);
+                    }
+                }
+                std::sort(out_networks.begin(), out_networks.end(),
+                          [](const WifiScanItem& a, const WifiScanItem& b) {
+                              return a.rssi > b.rssi;
+                          });
+            }
+        }
+
+        if (scan_err != ESP_OK) {
+            out_error = esp_err_to_name(scan_err);
+            return false;
+        }
+
+        ESP_LOGI(TAG, "Scan completed, found %d networks", (int)out_networks.size());
+        return true;
+    }
+
+    void RunWifiRestore() {
+        std::lock_guard<std::mutex> lock(wifi_op_mutex_);
+        wifi_restore_pending_.store(false);
+        if (settings_ui_ != nullptr && settings_ui_->IsOpen()) {
+            return;
+        }
+        if (!wifi_interrupted_by_settings_) {
+            return;
+        }
+
+        auto& wifi_manager = WifiManager::GetInstance();
+        if (wifi_manager.IsConnected()) {
+            wifi_interrupted_by_settings_ = false;
+            return;
+        }
+
+        wifi_interrupted_by_settings_ = false;
+
+        if (!wifi_manager.IsConfigMode()) {
+            if (!SsidManager::GetInstance().GetSsidList().empty()) {
+                if (connect_timer_ != nullptr) {
+                    esp_timer_start_once(connect_timer_, 20 * 1000 * 1000ULL);
+                }
+                ClearCoprocessorStaConfig();
+                wifi_manager.StartStation();
+                ApplyStaticIpIfConfigured();
+            } else {
+                StartWifiConfigMode();
+            }
+        }
+    }
+
     void OpenSettings(SettingsPage page) {
         if (settings_ui_ == nullptr) {
             settings_ui_.reset(new SettingsUi(
                 display_,
-                [this](const std::string& ssid, const std::string& password) {
-                    ConnectFromSettings(ssid, password);
+                [this](const std::string& ssid, const std::string& password, uint8_t channel) {
+                    ConnectFromSettings(ssid, password, channel);
                 },
-                [this]() { display_->SetStatusBarEntriesHidden(false); }));
+                [this]() {
+                    if (display_ != nullptr) {
+                        display_->SetStatusBarEntriesHidden(false);
+                    }
+                    if (!wifi_restore_pending_.exchange(true)) {
+                        BaseType_t ok = xTaskCreate(
+                            [](void* arg) {
+                                auto* board = static_cast<ReTerminalD1001Board*>(arg);
+                                board->RunWifiRestore();
+                                vTaskDelete(nullptr);
+                            },
+                            "d1001_wifi_restore", 8192, this, 3, nullptr);
+                        if (ok != pdPASS) {
+                            wifi_restore_pending_.store(false);
+                            ESP_LOGE(TAG, "Failed to create d1001_wifi_restore task");
+                        }
+                    }
+                }));
+            settings_ui_->SetScanCallback(
+                [this](uint32_t generation, std::vector<WifiNetworkInfo>& out_networks,
+                       std::string& out_error) -> bool {
+                    return ScanWifiNetworks(generation, out_networks, out_error);
+                });
             settings_ui_->SetIconFontProvider(
                 [this](bool large) { return display_->GetIconFont(large); });
             settings_ui_->SetPowerSaveChangedCallback([this]() { ApplyPowerSaveConfig(); });
             settings_ui_->SetFaceCallbacks(
-                [this](int& mode, std::string& endpoint) {
+                [this](int& mode, std::string& endpoint, bool& model_available) {
                     mode = face_service_ != nullptr ? face_service_->GetMode() : 0;
                     endpoint =
                         face_service_ != nullptr ? face_service_->GetEndpoint() : "";
+                    model_available =
+                        face_service_ != nullptr && face_service_->IsModelAvailable();
                 },
                 [this](int mode, const std::string& endpoint) {
                     if (face_service_ != nullptr) {
@@ -555,18 +951,21 @@ private:
 
     // Runs on a worker task: swap the credentials in, restart the station and
     // wait for the link. On failure the previous credentials are restored.
-    void ConnectFromSettings(const std::string& ssid, const std::string& password) {
-        auto* request = new ConnectRequest{this, ssid, password};
+    void ConnectFromSettings(const std::string& ssid, const std::string& password, uint8_t channel) {
+        uint32_t gen = (settings_ui_ != nullptr) ? settings_ui_->CurrentConnectGeneration() : 0;
+        auto* request = new ConnectRequest{this, ssid, password, channel, gen};
         BaseType_t ok = xTaskCreate(
             [](void* arg) {
                 std::unique_ptr<ConnectRequest> request(static_cast<ConnectRequest*>(arg));
                 request->board->RunConnect(*request);
                 vTaskDelete(nullptr);
             },
-            "d1001_wifi_set", 4096, request, 3, nullptr);
+            "d1001_wifi_set", 8192, request, 3, nullptr);
         if (ok != pdPASS) {
             delete request;
-            settings_ui_->OnConnectResult(false, "无法启动连接任务");
+            if (settings_ui_ != nullptr) {
+                settings_ui_->OnConnectResult(false, ssid, "", "无法启动连接任务", gen);
+            }
         }
     }
 
@@ -574,71 +973,220 @@ private:
         ReTerminalD1001Board* board;
         std::string ssid;
         std::string password;
+        uint8_t channel = 0;
+        uint32_t generation = 0;
     };
 
     void RunConnect(const ConnectRequest& request) {
-        auto& ssid_manager = SsidManager::GetInstance();
-
-        // Snapshot the previous entry so a failed attempt can be rolled back.
-        bool existed = false;
-        std::string old_password;
-        for (const auto& item : ssid_manager.GetSsidList()) {
-            if (item.ssid == request.ssid) {
-                existed = true;
-                old_password = item.password;
-                break;
+        std::lock_guard<std::mutex> lock(wifi_op_mutex_);
+        auto& app = Application::GetInstance();
+        if (app.GetDeviceState() == kDeviceStateUpgrading) {
+            if (settings_ui_ != nullptr) {
+                settings_ui_->OnConnectResult(false, request.ssid, "", "正在升级固件，请稍后再试",
+                                              request.generation);
             }
+            return;
         }
-        ssid_manager.AddSsid(request.ssid, request.password);
+
+        if (connect_timer_ != nullptr) {
+            esp_timer_stop(connect_timer_);
+        }
+        wifi_interrupted_by_settings_ = true;
 
         auto& wifi_manager = WifiManager::GetInstance();
-        auto& app = Application::GetInstance();
-        auto state = app.GetDeviceState();
-        if (state == kDeviceStateIdle || state == kDeviceStateListening ||
-            state == kDeviceStateSpeaking) {
-            // Tear the protocol down before the link is taken away.
-            EnterWifiConfigMode();
-            for (int i = 0; i < 60 && !IsInWifiConfigMode(); i++) {
-                vTaskDelay(pdMS_TO_TICKS(100));
-            }
+        if (wifi_manager.IsConfigMode()) {
+            StopConfigApSilently();
         }
+        wifi_manager.StopStation();
 
-        ESP_LOGI(TAG, "Connecting to %s from the settings UI", request.ssid.c_str());
-        wifi_manager.StartStation();
-
-        bool success = false;
-        for (int i = 0; i < 200; i++) {
-            if (wifi_manager.IsConnected() && wifi_manager.GetSsid() == request.ssid) {
-                success = true;
-                break;
-            }
-            vTaskDelay(pdMS_TO_TICKS(100));
-        }
-
-        std::string message;
-        if (success) {
-            message = "已连接到 " + request.ssid + "\nIP: " + wifi_manager.GetIpAddress();
-        } else {
-            message = "无法连接到 " + request.ssid + "，请检查密码后重试";
-            // Roll the credentials back so a wrong password is not kept.
-            const auto& list = ssid_manager.GetSsidList();
-            for (size_t i = 0; i < list.size(); i++) {
-                if (list[i].ssid == request.ssid) {
-                    ssid_manager.RemoveSsid((int)i);
-                    break;
+        struct ScheduleSync {
+            SemaphoreHandle_t sem = nullptr;
+            std::atomic<bool> abort_connect{false};
+            std::atomic<bool> reboot_on_success{false};
+            std::atomic<bool> timed_out{false};
+            ScheduleSync() { sem = xSemaphoreCreateBinary(); }
+            ~ScheduleSync() {
+                if (sem != nullptr) {
+                    vSemaphoreDelete(sem);
                 }
             }
-            if (existed) {
-                ssid_manager.AddSsid(request.ssid, old_password);
+        };
+        auto sync = std::make_shared<ScheduleSync>();
+        app.Schedule([&app, sync]() {
+            if (sync->timed_out.load()) {
+                return;
+            }
+            auto state = app.GetDeviceState();
+            if (state == kDeviceStateUpgrading || state == kDeviceStateFatalError) {
+                sync->abort_connect.store(true);
+                if (sync->sem != nullptr) {
+                    xSemaphoreGive(sync->sem);
+                }
+                return;
+            }
+            if (state == kDeviceStateActivating) {
+                // ActivationTask runs on its own task and may call InitializeProtocol()
+                // or access ota_/protocol_. Do not ResetProtocol() or force state out
+                // of Activating; reboot cleanly onto the new Wi-Fi after connecting.
+                sync->reboot_on_success.store(true);
+                if (sync->sem != nullptr) {
+                    xSemaphoreGive(sync->sem);
+                }
+                return;
+            }
+            if (state == kDeviceStateStarting || state == kDeviceStateWifiConfiguring) {
+                app.SetDeviceState(kDeviceStateWifiConfiguring);
+                if (sync->sem != nullptr) {
+                    xSemaphoreGive(sync->sem);
+                }
+                return;
+            }
+            app.ResetProtocol();
+            app.Schedule([&app, sync]() {
+                if (sync->timed_out.load()) {
+                    return;
+                }
+                auto s = app.GetDeviceState();
+                if (s == kDeviceStateConnecting || s == kDeviceStateListening ||
+                    s == kDeviceStateSpeaking || s == kDeviceStateNotifying) {
+                    app.SetDeviceState(kDeviceStateIdle);
+                }
+                if (app.GetDeviceState() == kDeviceStateIdle) {
+                    app.SetDeviceState(kDeviceStateWifiConfiguring);
+                }
+                if (sync->sem != nullptr) {
+                    xSemaphoreGive(sync->sem);
+                }
+            });
+        });
+        if (sync->sem == nullptr || xSemaphoreTake(sync->sem, pdMS_TO_TICKS(3000)) != pdTRUE) {
+            sync->timed_out.store(true);
+            sync->reboot_on_success.store(true);
+        }
+        const bool abort_connect = sync->abort_connect.load();
+        const bool reboot_on_success = sync->reboot_on_success.load();
+        if (abort_connect) {
+            wifi_interrupted_by_settings_ = false;
+            if (!SsidManager::GetInstance().GetSsidList().empty()) {
+                wifi_manager.StartStation();
+                ApplyStaticIpIfConfigured();
+            }
+            if (settings_ui_ != nullptr) {
+                settings_ui_->OnConnectResult(false, request.ssid, "",
+                                              "当前状态无法切换网络，请稍后再试",
+                                              request.generation);
+            }
+            return;
+        }
+
+        auto& ssid_manager = SsidManager::GetInstance();
+        const auto prev_ssids = ssid_manager.GetSsidList();
+
+        // Keep only the requested SSID in SsidManager while connecting so
+        // WifiStation::HandleScanResult() (which sorts by RSSI) cannot hijack
+        // the attempt onto a stronger previously saved network.
+        ssid_manager.Clear();
+        ssid_manager.AddSsid(request.ssid, request.password, request.channel);
+
+        ESP_LOGI(TAG, "Connecting to %s (channel %u) from settings UI", request.ssid.c_str(),
+                 request.channel);
+
+        ClearCoprocessorStaConfig();
+        wifi_manager.StartStation();
+        ApplyStaticIpIfConfigured();
+
+        bool success = false;
+        std::string ip;
+        for (int i = 0; i < 60; i++) {
+            vTaskDelay(pdMS_TO_TICKS(500));
+            if (wifi_manager.IsConnected()) {
+                std::string connected_ssid = wifi_manager.GetSsid();
+                if (connected_ssid.empty()) {
+                    wifi_ap_record_t ap_info = {};
+                    if (esp_wifi_sta_get_ap_info(&ap_info) == ESP_OK) {
+                        connected_ssid.assign(
+                            reinterpret_cast<const char*>(ap_info.ssid),
+                            strnlen(reinterpret_cast<const char*>(ap_info.ssid),
+                                    sizeof(ap_info.ssid)));
+                    }
+                }
+                if (connected_ssid == request.ssid) {
+                    ip = wifi_manager.GetIpAddress();
+                    if (!ip.empty() && ip != "0.0.0.0") {
+                        success = true;
+                        break;
+                    }
+                }
+            } else if (i == 8 || i == 24) {
+                // On ESP32-C6 esp-hosted 2.3.0, WifiStation's initial StartScan()
+                // right after STA_START can fail with ESP_ERR_WIFI_STATE (12294),
+                // and the subsequent reason:8 disconnect can hit ESP_ERR_WIFI_SSID
+                // (12298), leaving WifiStation without a retry timer. Kicking an
+                // async full scan here delivers WIFI_EVENT_SCAN_DONE to WifiStation.
+                ESP_LOGW(TAG, "Connect still pending at %ds; kicking async scan for %s",
+                         (i + 1) / 2, request.ssid.c_str());
+                esp_wifi_disconnect();
+                vTaskDelay(pdMS_TO_TICKS(200));
+                esp_err_t kick_err = esp_wifi_scan_start(nullptr, false);
+                if (kick_err != ESP_OK) {
+                    ESP_LOGW(TAG, "Kick scan returned: %s", esp_err_to_name(kick_err));
+                }
             }
         }
-        settings_ui_->OnConnectResult(success, message);
+
+        if (success) {
+            // Restore other previously saved networks behind the newly connected one.
+            uint8_t connected_ch = request.channel;
+            if (int ch = wifi_manager.GetChannel(); ch > 0) {
+                connected_ch = static_cast<uint8_t>(ch);
+            }
+            ssid_manager.Clear();
+            for (auto it = prev_ssids.rbegin(); it != prev_ssids.rend(); ++it) {
+                if (it->ssid != request.ssid) {
+                    ssid_manager.AddSsid(it->ssid, it->password, it->channel);
+                }
+            }
+            ssid_manager.AddSsid(request.ssid, request.password, connected_ch);
+
+            ApplyStaticIpIfConfigured();
+            wifi_interrupted_by_settings_ = false;
+            if (settings_ui_ != nullptr) {
+                settings_ui_->OnConnectResult(true, request.ssid, ip, "", request.generation,
+                                              reboot_on_success);
+            }
+            if (reboot_on_success && (settings_ui_ == nullptr || !settings_ui_->IsOpen())) {
+                vTaskDelay(pdMS_TO_TICKS(1000));
+                app.Schedule([]() { Application::GetInstance().Reboot(); });
+                vTaskDelay(pdMS_TO_TICKS(3000));
+                esp_restart();
+            }
+        } else {
+            wifi_manager.StopStation();
+            ssid_manager.Clear();
+            for (auto it = prev_ssids.rbegin(); it != prev_ssids.rend(); ++it) {
+                ssid_manager.AddSsid(it->ssid, it->password, it->channel);
+            }
+            if (!ssid_manager.GetSsidList().empty()) {
+                ClearCoprocessorStaConfig();
+                wifi_manager.StartStation();
+                ApplyStaticIpIfConfigured();
+            }
+            wifi_interrupted_by_settings_ = true;
+            std::string error_msg = "无法连接到 " + request.ssid + "，请检查密码后重试";
+            if (settings_ui_ != nullptr) {
+                settings_ui_->OnConnectResult(false, request.ssid, "", error_msg, request.generation);
+            }
+        }
     }
 
     void InitializeButtons() {
         boot_button_.OnClick([this]() {
+            if (power_save_timer_ != nullptr) {
+                power_save_timer_->WakeUp();
+            }
             auto& app = Application::GetInstance();
-            if (app.GetDeviceState() == kDeviceStateStarting) {
+            if (app.GetDeviceState() == kDeviceStateStarting &&
+                (settings_ui_ == nullptr || !settings_ui_->IsOpen())) {
                 EnterWifiConfigMode();
                 return;
             }
@@ -648,7 +1196,12 @@ private:
         // starts (seen on hardware: a phantom LONG_PRESS fired 3.6 s after
         // boot and powered the board off), so the power-off long press is
         // armed only after one real press/release cycle has been observed.
-        boot_button_.OnPressUp([this]() { power_off_armed_ = true; });
+        boot_button_.OnPressUp([this]() {
+            if (power_save_timer_ != nullptr) {
+                power_save_timer_->WakeUp();
+            }
+            power_off_armed_ = true;
+        });
         boot_button_.OnLongPress([this]() {
             if (!power_off_armed_) {
                 ESP_LOGW(TAG, "Ignoring long press before the first release (boot-time phantom)");
@@ -662,10 +1215,10 @@ private:
     // worker: the power amplifier has to be muted before the rail drops or the
     // speaker pops, and that needs a delay the button task must not sit in.
     void StartPowerOff() {
-        if (powering_off_) {
+        bool expected = false;
+        if (!powering_off_.compare_exchange_strong(expected, true)) {
             return;
         }
-        powering_off_ = true;
         ESP_LOGW(TAG, "Long press on GPIO3: powering off");
         if (display_ != nullptr) {
             display_->ShowNotification("正在关机 ...", 10000);
@@ -683,14 +1236,16 @@ private:
                 // silent (the PA and power hold were just dropped).
                 ESP_LOGW(TAG, "Still running after PowerOff(); external power - restoring rails");
                 board->expander_.SetPowerHold(true);
-                board->expander_.SetPowerAmp(true);
+                if (board->audio_codec_ != nullptr && board->audio_codec_->output_enabled()) {
+                    board->expander_.SetPowerAmp(true);
+                }
                 if (board->display_ != nullptr) {
                     board->display_->ShowNotification("外部供电，无法关机", 3000);
                 }
                 board->powering_off_ = false;
                 vTaskDelete(nullptr);
             },
-            "d1001_poweroff", 3072, this, 5, nullptr);
+            "d1001_poweroff", 6144, this, 5, nullptr);
         if (ok != pdPASS) {
             powering_off_ = false;
         }
@@ -734,10 +1289,45 @@ private:
             .csi = &csi_config,
         };
 
-        camera_ = new EspVideo(camera_config);
+        camera_ = new D1001Camera(camera_config);
         camera_->SetHMirror(false);
         camera_->SetVFlip(false);
         ESP_LOGI(TAG, "Camera initialized");
+    }
+
+    // WifiBoard's connect timeout stops the station and starts the phone
+    // provisioning AP, after which the board no longer reconnects on its own
+    // when the router comes back. This board has a touch Wi-Fi setup in the
+    // status bar, so the timeout only prompts for it and the station keeps
+    // retrying. The base class starts and stops connect_timer_ by handle, so
+    // swapping the timer here changes the callback and nothing else; the base
+    // destructor deletes whichever timer the handle points to.
+    void InstallWifiPromptTimer() {
+        esp_timer_handle_t prompt_timer = nullptr;
+        const esp_timer_create_args_t timer_args = {
+            .callback =
+                [](void*) {
+                    ESP_LOGW(TAG, "Wi-Fi connect timeout; prompting on-screen setup");
+                    Application::GetInstance().Schedule([]() {
+                        Application::GetInstance().Alert(
+                            "未连接网络", "点击左上角网络图标，可在屏幕上直接配置 Wi-Fi", "gear",
+                            Lang::Sounds::OGG_WIFICONFIG);
+                    });
+                },
+            .arg = this,
+            .dispatch_method = ESP_TIMER_TASK,
+            .name = "d1001_wifi_prompt",
+            .skip_unhandled_events = true,
+        };
+        if (esp_timer_create(&timer_args, &prompt_timer) != ESP_OK) {
+            ESP_LOGE(TAG, "Wi-Fi prompt timer not created; keeping the config AP fallback");
+            return;
+        }
+        if (connect_timer_ != nullptr) {
+            esp_timer_stop(connect_timer_);
+            esp_timer_delete(connect_timer_);
+        }
+        connect_timer_ = prompt_timer;
     }
 
 public:
@@ -774,6 +1364,7 @@ public:
         InitializeTouch(rotation);
         InitializeCamera();
         InitializeButtons();
+        InstallWifiPromptTimer();
 
         GetBacklight()->RestoreBrightness();
 
@@ -803,7 +1394,16 @@ public:
         power_save_timer_->OnExitSleepMode([this]() {
             GetBacklight()->RestoreBrightness();
         });
-        power_save_timer_->OnShutdownRequest([this]() { StartPowerOff(); });
+        power_save_timer_->OnShutdownRequest([this]() {
+            auto& app = Application::GetInstance();
+            if (app.GetDeviceState() == kDeviceStateIdle) {
+                StartPowerOff();
+            } else {
+                if (power_save_timer_ != nullptr) {
+                    power_save_timer_->WakeUp();
+                }
+            }
+        });
         power_save_timer_->SetEnabled(true);
     }
 
@@ -821,7 +1421,10 @@ public:
         std::string gw = settings.GetString("static_gw", "");
         std::string mask = settings.GetString("static_mask", "");
         std::string dns = settings.GetString("static_dns", "");
-        esp_netif_t* netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+        esp_netif_t* netif = esp_netif_get_handle_from_ifkey("WIFI_STA_RMT");
+        if (netif == nullptr) {
+            netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+        }
         if (netif == nullptr || ip.empty() || gw.empty() || mask.empty()) {
             ESP_LOGW(TAG, "Static IP enabled but incomplete, keeping DHCP");
             return;
@@ -845,8 +1448,211 @@ public:
         ESP_LOGI(TAG, "Static IP %s (gw %s) applied, DHCP disabled", ip.c_str(), gw.c_str());
     }
 
+    static bool ReadNvsStringSafe(nvs_handle_t handle, const char* key, std::string& out) {
+        size_t required_size = 0;
+        esp_err_t err = nvs_get_str(handle, key, nullptr, &required_size);
+        if (err == ESP_ERR_NVS_NOT_FOUND) {
+            out.clear();
+            return true;
+        }
+        if (err != ESP_OK || required_size == 0) {
+            return false;
+        }
+        std::vector<char> buf(required_size);
+        err = nvs_get_str(handle, key, buf.data(), &required_size);
+        if (err != ESP_OK) {
+            return false;
+        }
+        out.assign(buf.data());
+        while (!out.empty() && out.back() == '\0') {
+            out.pop_back();
+        }
+        return true;
+    }
+
+    bool ApplyPendingOtaCacheInvalidationAtBoot() {
+        std::string current_ota_url;
+        uint8_t ota_dirty = 0;
+        bool wifi_read_ok = false;
+        nvs_handle_t wifi_handle = 0;
+        esp_err_t wifi_err = nvs_open("wifi", NVS_READONLY, &wifi_handle);
+        if (wifi_err == ESP_ERR_NVS_NOT_FOUND) {
+            wifi_read_ok = true;
+        } else if (wifi_err == ESP_OK) {
+            wifi_read_ok = ReadNvsStringSafe(wifi_handle, "ota_url", current_ota_url);
+            esp_err_t dirty_err = nvs_get_u8(wifi_handle, "ota_dirty", &ota_dirty);
+            if (dirty_err != ESP_OK && dirty_err != ESP_ERR_NVS_NOT_FOUND) {
+                wifi_read_ok = false;
+            }
+            nvs_close(wifi_handle);
+        }
+
+        std::string last_ota_url;
+        uint8_t ota_applied = 0;
+        bool rt_read_ok = false;
+        nvs_handle_t rt_handle = 0;
+        esp_err_t rt_err = nvs_open("reterminal", NVS_READONLY, &rt_handle);
+        if (rt_err == ESP_ERR_NVS_NOT_FOUND) {
+            rt_read_ok = true;
+        } else if (rt_err == ESP_OK) {
+            rt_read_ok = ReadNvsStringSafe(rt_handle, "last_ota_url", last_ota_url);
+            esp_err_t applied_err = nvs_get_u8(rt_handle, "ota_applied", &ota_applied);
+            if (applied_err != ESP_OK && applied_err != ESP_ERR_NVS_NOT_FOUND) {
+                rt_read_ok = false;
+            }
+            nvs_close(rt_handle);
+        }
+
+        if (!wifi_read_ok || !rt_read_ok) {
+            ESP_LOGE(TAG, "Fail-closed: skipping boot network start due to NVS read failure");
+            return false;
+        }
+
+        if (ota_dirty == 0 && ota_applied == 0) {
+            // Baseline initialization on first boot without wiping caches
+            if (nvs_open("reterminal", NVS_READWRITE, &rt_handle) == ESP_OK) {
+                nvs_set_str(rt_handle, "last_ota_url", current_ota_url.c_str());
+                nvs_set_u8(rt_handle, "ota_applied", 1);
+                nvs_commit(rt_handle);
+                nvs_close(rt_handle);
+            }
+            return true;
+        }
+
+        if (ota_dirty != 0 || current_ota_url != last_ota_url) {
+            ESP_LOGI(TAG, "Invalidating protocol caches at boot (dirty=%u, url: '%s' -> '%s')",
+                     (unsigned)ota_dirty, last_ota_url.c_str(), current_ota_url.c_str());
+            bool erase_ok = true;
+
+            // Clear websocket namespace
+            {
+                nvs_handle_t h = 0;
+                esp_err_t err = nvs_open("websocket", NVS_READWRITE, &h);
+                if (err == ESP_OK) {
+                    if (nvs_erase_all(h) != ESP_OK || nvs_commit(h) != ESP_OK) {
+                        // Fallback: overwrite main key with empty string
+                        if (nvs_set_str(h, "url", "") != ESP_OK || nvs_commit(h) != ESP_OK) {
+                            erase_ok = false;
+                        }
+                    }
+                    nvs_close(h);
+                } else if (err != ESP_ERR_NVS_NOT_FOUND) {
+                    erase_ok = false;
+                }
+            }
+
+            // Clear mqtt namespace
+            {
+                nvs_handle_t h = 0;
+                esp_err_t err = nvs_open("mqtt", NVS_READWRITE, &h);
+                if (err == ESP_OK) {
+                    if (nvs_erase_all(h) != ESP_OK || nvs_commit(h) != ESP_OK) {
+                        // Fallback: overwrite main key with empty string
+                        if (nvs_set_str(h, "endpoint", "") != ESP_OK || nvs_commit(h) != ESP_OK) {
+                            erase_ok = false;
+                        }
+                    }
+                    nvs_close(h);
+                } else if (err != ESP_ERR_NVS_NOT_FOUND) {
+                    erase_ok = false;
+                }
+            }
+
+            if (erase_ok) {
+                if (nvs_open("reterminal", NVS_READWRITE, &rt_handle) == ESP_OK) {
+                    nvs_set_str(rt_handle, "last_ota_url", current_ota_url.c_str());
+                    nvs_set_u8(rt_handle, "ota_applied", 1);
+                    nvs_commit(rt_handle);
+                    nvs_close(rt_handle);
+                }
+                if (nvs_open("wifi", NVS_READWRITE, &wifi_handle) == ESP_OK) {
+                    nvs_set_u8(wifi_handle, "ota_dirty", 0);
+                    nvs_commit(wifi_handle);
+                    nvs_close(wifi_handle);
+                }
+                ESP_LOGI(TAG, "Protocol caches cleared successfully at boot");
+                return true;
+            } else {
+                ESP_LOGE(TAG, "Failed to completely clear protocol caches at boot; fail-closed");
+                return false;
+            }
+        }
+        return true;
+    }
+
     virtual void StartNetwork() override {
+        bool ota_cache_ok = ApplyPendingOtaCacheInvalidationAtBoot();
         WifiBoard::StartNetwork();
+        if (!ota_cache_ok) {
+            if (connect_timer_ != nullptr) {
+                esp_timer_stop(connect_timer_);
+            }
+            auto& wifi_manager = WifiManager::GetInstance();
+            wifi_manager.StopStation();
+            if (wifi_manager.IsConfigMode()) {
+                StopConfigApSilently();
+            }
+            Application::GetInstance().Schedule([]() {
+                Application::GetInstance().Alert("存储异常", "旧服务缓存清理失败，请在网络设置中重新保存 OTA 地址", "cancel");
+            });
+        } else {
+            auto& wifi_manager = WifiManager::GetInstance();
+            if (!wifi_manager.IsConfigMode() && !SsidManager::GetInstance().GetSsidList().empty()) {
+                // Watchdog for ESP32-C6 esp-hosted 2.3.0: if WifiStation's boot
+                // StartScan() fails with ESP_ERR_WIFI_STATE (12294) and stalls,
+                // kick an async scan after C6 settles so WifiStation recovers.
+                xTaskCreate(
+                    [](void* arg) {
+                        auto* board = static_cast<ReTerminalD1001Board*>(arg);
+                        const int delays_ms[] = {5000, 7000};
+                        for (int d : delays_ms) {
+                            vTaskDelay(pdMS_TO_TICKS(d));
+                            std::lock_guard<std::mutex> lock(board->wifi_op_mutex_);
+                            auto& wm = WifiManager::GetInstance();
+                            if (wm.IsConnected() || wm.IsConfigMode() ||
+                                (board->settings_ui_ != nullptr &&
+                                 board->settings_ui_->IsOpen())) {
+                                break;
+                            }
+                            ESP_LOGW(TAG, "Boot Wi-Fi still not connected; kicking async scan");
+                            esp_wifi_disconnect();
+                            vTaskDelay(pdMS_TO_TICKS(200));
+                            esp_err_t err = esp_wifi_scan_start(nullptr, false);
+                            if (err != ESP_OK) {
+                                ESP_LOGW(TAG, "Boot kick scan returned: %s", esp_err_to_name(err));
+                            }
+                        }
+                        vTaskDelete(nullptr);
+                    },
+                    "d1001_wifi_kick", 4096, this, 3, nullptr);
+            }
+        }
+        WifiManager::GetInstance().SetEventCallback([this](WifiEvent event, const std::string& data) {
+            switch (event) {
+                case WifiEvent::Scanning:
+                    OnNetworkEvent(NetworkEvent::Scanning);
+                    break;
+                case WifiEvent::Connecting:
+                    OnNetworkEvent(NetworkEvent::Connecting, data);
+                    break;
+                case WifiEvent::Connected:
+                    OnNetworkEvent(NetworkEvent::Connected, data);
+                    break;
+                case WifiEvent::Disconnected:
+                    OnNetworkEvent(NetworkEvent::Disconnected);
+                    break;
+                case WifiEvent::ConfigModeEnter:
+                    OnNetworkEvent(NetworkEvent::WifiConfigModeEnter);
+                    break;
+                case WifiEvent::ConfigModeExit:
+                    if (suppress_config_exit_reconnect_.load()) {
+                        in_config_mode_ = false;
+                        return;
+                    }
+                    OnNetworkEvent(NetworkEvent::WifiConfigModeExit);
+                    break;
+            }
+        });
         ApplyStaticIpIfConfigured();
         if (push_panel_ == nullptr && display_ != nullptr) {
 #if !CONFIG_ESP_VIDEO_ENABLE_ISP_PIPELINE_CONTROLLER
@@ -880,7 +1686,7 @@ public:
                     if (camera_ == nullptr) {
                         return false;
                     }
-                    EspVideo::RawFrame info;
+                    D1001Camera::RawFrame info;
                     if (!camera_->CaptureRawCopy(bytes, info)) {
                         return false;
                     }
@@ -893,6 +1699,7 @@ public:
             if (camera_ != nullptr) {
                 face_service_.reset(new FaceService(camera_));
                 face_service_->Start();
+                display_->ApplyFaceIconState(face_service_->GetMode());
                 display_->SetFaceToggleCallback([this]() {
                     return face_service_ != nullptr ? face_service_->ToggleMode() : -1;
                 });
@@ -913,9 +1720,19 @@ public:
         }
     }
 
+    virtual void SetPowerSaveLevel(PowerSaveLevel level) override {
+        if (level != PowerSaveLevel::LOW_POWER) {
+            if (power_save_timer_ != nullptr) {
+                power_save_timer_->WakeUp();
+            }
+        }
+        WifiBoard::SetPowerSaveLevel(level);
+    }
+
     virtual bool GetBatteryLevel(int& level, bool& charging, bool& discharging) override {
         return battery_ != nullptr && battery_->GetLevel(level, charging, discharging);
     }
+
 
     virtual AudioCodec* GetAudioCodec() override { return audio_codec_; }
 

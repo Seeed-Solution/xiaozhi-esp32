@@ -4,8 +4,13 @@
 #include "settings.h"
 
 #include <esp_log.h>
+#include <esp_wifi.h>
 #include <arpa/inet.h>
+#include <netdb.h>
+#include <algorithm>
+#include <charconv>
 #include <cstring>
+#include <system_error>
 #include "assets/lang_config.h"
 
 #define TAG "MQTT"
@@ -45,7 +50,7 @@ MqttProtocol::~MqttProtocol() {
         esp_timer_delete(reconnect_timer_);
     }
 
-    std::unique_ptr<Udp> udp;
+    std::shared_ptr<Udp> udp;
     {
         std::lock_guard<std::mutex> lock(channel_mutex_);
         udp = std::move(udp_);
@@ -123,7 +128,6 @@ bool MqttProtocol::StartMqttClient(bool report_error) {
             return;
         }
 
-        ESP_LOGI(TAG, "MQTT msg type: %s", type->valuestring);
         if (strcmp(type->valuestring, "hello") == 0) {
             ParseServerHello(root);
         } else if (strcmp(type->valuestring, "goodbye") == 0) {
@@ -139,26 +143,55 @@ bool MqttProtocol::StartMqttClient(bool report_error) {
                     }
                 });
             }
-        } else if (on_incoming_json_ != nullptr) {
-            on_incoming_json_(root);
+        } else {
+            if (strcmp(type->valuestring, "tts") == 0) {
+                auto state = cJSON_GetObjectItem(root, "state");
+                if (cJSON_IsString(state)) {
+                    CheckUdpHealth(state->valuestring);
+                }
+            }
+            if (on_incoming_json_ != nullptr) {
+                on_incoming_json_(root);
+            }
         }
         cJSON_Delete(root);
         last_incoming_time_ = std::chrono::steady_clock::now();
     });
 
-    ESP_LOGI(TAG, "Connecting to endpoint %s", endpoint.c_str());
     std::string broker_address;
     int broker_port = 8883;
     size_t pos = endpoint.find(':');
     if (pos != std::string::npos) {
         broker_address = endpoint.substr(0, pos);
-        broker_port = std::stoi(endpoint.substr(pos + 1));
+        auto port_str = endpoint.substr(pos + 1);
+        int parsed_port = 0;
+        auto [ptr, ec] =
+            std::from_chars(port_str.data(), port_str.data() + port_str.size(), parsed_port);
+        if (ec == std::errc() && ptr == port_str.data() + port_str.size() && parsed_port > 0 &&
+            parsed_port <= UINT16_MAX) {
+            broker_port = parsed_port;
+        } else {
+            ESP_LOGW(TAG, "Invalid port in MQTT endpoint \"%s\", using %d", endpoint.c_str(),
+                     broker_port);
+        }
     } else {
         broker_address = endpoint;
     }
-    if (!mqtt_->Connect(broker_address, broker_port, client_id, username, password)) {
-        ESP_LOGE(TAG, "Failed to connect to endpoint, code=%d", mqtt_->GetLastError());
-        SetError(Lang::Strings::SERVER_NOT_CONNECTED);
+    ESP_LOGI(TAG, "Connecting to endpoint %s:%d", broker_address.c_str(), broker_port);
+    if (Board::GetInstance().GetBoardType() == "wifi") {
+        struct hostent* server = gethostbyname(broker_address.c_str());
+        if (server != nullptr && server->h_addr != nullptr) {
+            ESP_LOGI(TAG, "Resolved MQTT host %s -> %s", broker_address.c_str(),
+                     inet_ntoa(*reinterpret_cast<struct in_addr*>(server->h_addr)));
+        } else {
+            ESP_LOGW(TAG, "Failed to resolve MQTT host %s", broker_address.c_str());
+        }
+    }
+    if (auto connected = mqtt_->Connect(broker_address, broker_port, client_id, username, password);
+        !connected) {
+        ESP_LOGE(TAG, "Failed to connect to endpoint: %s", connected.error().ToString().c_str());
+        SetError(Lang::Strings::SERVER_NOT_CONNECTED,
+                 broker_address + ":" + std::to_string(broker_port));
         return false;
     }
 
@@ -179,21 +212,31 @@ bool MqttProtocol::SendText(const std::string& text) {
 }
 
 bool MqttProtocol::SendAudio(std::unique_ptr<AudioStreamPacket> packet) {
-    std::lock_guard<std::mutex> lock(channel_mutex_);
-    if (udp_ == nullptr) {
-        return false;
-    }
-
     constexpr size_t kAudioHeaderSize = 16;
-    if (aes_nonce_.size() != kAudioHeaderSize || packet->payload.size() > UINT16_MAX) {
-        ESP_LOGE(TAG, "Invalid AES nonce or audio payload length: %zu", packet->payload.size());
-        return false;
+
+    // Keep the critical section short: only snapshot the channel state here.
+    // udp->Send() below may block waiting for the modem, and the UDP receive
+    // callback needs channel_mutex_ on the modem's AT event task.
+    std::shared_ptr<Udp> udp;
+    std::string nonce;
+    uint32_t sequence;
+    {
+        std::lock_guard<std::mutex> lock(channel_mutex_);
+        if (udp_ == nullptr) {
+            return false;
+        }
+        if (aes_nonce_.size() != kAudioHeaderSize || packet->payload.size() > UINT16_MAX) {
+            ESP_LOGE(TAG, "Invalid AES nonce or audio payload length: %zu",
+                     packet->payload.size());
+            return false;
+        }
+        udp = udp_;
+        nonce = aes_nonce_;
+        sequence = htonl(++local_sequence_);
     }
 
-    std::string nonce(aes_nonce_);
     const uint16_t payload_len = htons(static_cast<uint16_t>(packet->payload.size()));
     const uint32_t timestamp = htonl(packet->timestamp);
-    const uint32_t sequence = htonl(++local_sequence_);
     memcpy(nonce.data() + 2, &payload_len, sizeof(payload_len));
     memcpy(nonce.data() + 8, &timestamp, sizeof(timestamp));
     memcpy(nonce.data() + 12, &sequence, sizeof(sequence));
@@ -209,11 +252,12 @@ bool MqttProtocol::SendAudio(std::unique_ptr<AudioStreamPacket> packet) {
         return false;
     }
 
-    return udp_->Send(encrypted) > 0;
+    // Send without holding channel_mutex_ (see above).
+    return udp->Send(encrypted) > 0;
 }
 
 void MqttProtocol::CloseAudioChannel(bool send_goodbye) {
-    std::unique_ptr<Udp> udp;
+    std::shared_ptr<Udp> udp;
     {
         std::lock_guard<std::mutex> lock(channel_mutex_);
         udp = std::move(udp_);
@@ -272,6 +316,7 @@ bool MqttProtocol::OpenAudioChannel() {
          * |payload payload_len|
          */
         constexpr size_t kAudioHeaderSize = 16;
+        udp_rx_packets_++;
         if (data.size() < kAudioHeaderSize) {
             ESP_LOGE(TAG, "Invalid audio packet size: %zu", data.size());
             return;
@@ -334,8 +379,9 @@ bool MqttProtocol::OpenAudioChannel() {
         }
     });
 
-    if (!udp->Connect(udp_server_, udp_port_)) {
-        ESP_LOGE(TAG, "Failed to connect UDP audio channel");
+    if (auto connected = udp->Connect(udp_server_, udp_port_); !connected) {
+        ESP_LOGE(TAG, "Failed to connect UDP audio channel: %s",
+                 connected.error().ToString().c_str());
         return false;
     }
     {
@@ -532,3 +578,98 @@ bool MqttProtocol::IsAudioChannelOpened() const {
     std::lock_guard<std::mutex> lock(channel_mutex_);
     return udp_ != nullptr && !error_occurred_ && !IsTimeout();
 }
+
+#if CONFIG_MQTT_UDP_FALLBACK_TO_WEBSOCKET
+namespace {
+
+constexpr int64_t kMinTtsDurationUs = 1000000;
+constexpr int kFallbackInitialBoots = 10;  // WebSocket boots before retrying MQTT
+constexpr int kFallbackMaxBoots = 200;     // doubled on each repeated failure
+
+// The decision is bound to the network it was made on: UDP being dropped here
+// says nothing about the next network. Boards without Wi-Fi share one key.
+std::string UdpFallbackKey() {
+    wifi_ap_record_t ap;
+    if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+        char key[16];  // "ws_" + 12 hex digits fits the 15-char NVS key limit
+        snprintf(key, sizeof(key), "ws_%02x%02x%02x%02x%02x%02x", ap.bssid[0], ap.bssid[1],
+                 ap.bssid[2], ap.bssid[3], ap.bssid[4], ap.bssid[5]);
+        return key;
+    }
+    return "ws_default";
+}
+
+}  // namespace
+
+bool MqttProtocol::IsUdpBlockedOnThisNetwork() {
+    auto key = UdpFallbackKey();
+    Settings settings("udp_fallback", true);
+    // Low 16 bits: boots left on WebSocket. High 16 bits: the penalty that
+    // produced them, doubled when the same network fails again.
+    int packed = settings.GetInt(key.c_str(), 0);
+    int boots_left = packed & 0xFFFF;
+    if (boots_left == 0) {
+        return false;
+    }
+    settings.SetInt(key.c_str(), (packed & ~0xFFFF) | (boots_left - 1));
+    ESP_LOGW(TAG, "UDP audio was blocked on this network, using WebSocket (%d boots left)",
+             boots_left - 1);
+    return true;
+}
+
+void MqttProtocol::CheckUdpHealth(const char* tts_state) {
+    if (strcmp(tts_state, "start") == 0) {
+        tts_start_rx_packets_ = udp_rx_packets_.load();
+        tts_start_time_us_ = esp_timer_get_time();
+        tts_sentences_ = 0;
+        return;
+    }
+    if (strcmp(tts_state, "sentence_start") == 0) {
+        tts_sentences_++;
+        return;
+    }
+    if (strcmp(tts_state, "stop") != 0 || tts_start_time_us_ < 0) {
+        return;
+    }
+    int64_t duration_us = esp_timer_get_time() - tts_start_time_us_;
+    uint32_t received = udp_rx_packets_.load() - tts_start_rx_packets_;
+    tts_start_time_us_ = -1;
+
+    if (received > 0) {
+        // UDP works here again: forget an earlier penalty for this network.
+        Settings settings("udp_fallback", true);
+        auto key = UdpFallbackKey();
+        if (settings.GetInt(key.c_str(), 0) != 0) {
+            settings.SetInt(key.c_str(), 0);
+        }
+        return;
+    }
+    // Only judge segments that announced speech and lasted long enough for
+    // audio to arrive; a healthy UDP path never delivers zero packets then.
+    if (tts_sentences_ == 0 || duration_us < kMinTtsDurationUs) {
+        return;
+    }
+    ESP_LOGW(TAG, "TTS segment (%d sentences, %d ms) delivered no UDP audio", tts_sentences_,
+             static_cast<int>(duration_us / 1000));
+
+    Settings websocket("websocket", false);
+    if (websocket.GetString("url").empty()) {
+        ESP_LOGW(TAG, "UDP audio looks blocked, but no WebSocket endpoint is configured");
+        return;
+    }
+    Settings settings("udp_fallback", true);
+    auto key = UdpFallbackKey();
+    int penalty = (settings.GetInt(key.c_str(), 0) >> 16) & 0xFFFF;
+    penalty = penalty == 0 ? kFallbackInitialBoots : std::min(penalty * 2, kFallbackMaxBoots);
+    settings.SetInt(key.c_str(), (penalty << 16) | penalty);
+    ESP_LOGE(TAG, "UDP audio is blocked on this network; rebooting into WebSocket for %d boots",
+             penalty);
+    // Protocols cannot be swapped in place (the OTA config is gone by now), so
+    // reboot and let InitializeProtocol() pick WebSocket.
+    auto& app = Application::GetInstance();
+    app.Schedule([&app]() { app.Reboot(); });
+}
+#else
+bool MqttProtocol::IsUdpBlockedOnThisNetwork() { return false; }
+void MqttProtocol::CheckUdpHealth(const char*) {}
+#endif

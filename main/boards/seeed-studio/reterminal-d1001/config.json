@@ -21,6 +21,7 @@
                 "CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_D3_4BIT_BUS_SLOT_1=10",
                 "CONFIG_ESP_HOSTED_SDIO_GPIO_RESET_SLAVE=13",
                 "CONFIG_ESPTOOLPY_FLASHSIZE_32MB=y",
+                "CONFIG_SPI_FLASH_SUPPORT_WINBOND_CHIP=y",
                 "CONFIG_PARTITION_TABLE_CUSTOM_FILENAME=\"partitions/v2/32m_d1001.csv\"",
                 "CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y",
                 "CONFIG_ESP32P4_REV_MIN_100=y",
@@ -45,14 +46,11 @@
                 "CONFIG_CAMERA_SC202CS_CUSTOMIZED_IPA_JSON_CONFIGURATION_FILE=y",
                 "CONFIG_CAMERA_SC202CS_CUSTOMIZED_IPA_JSON_CONFIGURATION_FILE_PATH=\"main/boards/seeed-studio/reterminal-d1001/sc202cs_reterminal.json\"",
                 "CONFIG_USE_DEVICE_AEC=y",
-                "CONFIG_WIFI_CONFIG_PROMPT_ONLY=y",
                 "CONFIG_WAKE_WORD_DETECTION_IN_LISTENING=y",
                 "CONFIG_HUMAN_FACE_DETECT_MODEL_IN_FLASH_PARTITION=y",
                 "CONFIG_FLASH_HUMAN_FACE_DETECT_MSRMNP_S8_V1=y"
             ],
             "build_options": {
-                "camera_hmirror": false,
-                "camera_vflip": false,
                 "multiline_chat": true
             }
         }

@@ -1,5 +1,8 @@
 #include "sensecap_audio_codec.h"
+#include "remote_display.h"
+#include "settings.h"
 
+#include <cstring>
 #include <esp_log.h>
 #include <driver/i2c_master.h>
 #include <driver/i2s_tdm.h>
@@ -151,33 +154,19 @@ void SensecapAudioCodec::CreateDuplexChannels(gpio_num_t mclk, gpio_num_t bclk, 
     ESP_LOGI(TAG, "Duplex channels created");
 }
 
+void SensecapAudioCodec::Start() {
+    // A volume of 0 saved in NVS comes back at 70 here instead of the common default of 10
+    bool saved_mute = Settings("audio", false).GetInt("output_volume", output_volume_) <= 0;
+    AudioCodec::Start();
+    if (saved_mute) {
+        output_volume_ = 70;
+        ESP_LOGW(TAG, "Saved output volume is muted, using %d on this board", output_volume_);
+    }
+}
+
 void SensecapAudioCodec::SetOutputVolume(int volume) {
     ESP_ERROR_CHECK(esp_codec_dev_set_out_vol(output_dev_, volume));
     AudioCodec::SetOutputVolume(volume);
-}
-
-void SensecapAudioCodec::OpenInputDev() {
-    esp_codec_dev_sample_info_t fs = {
-        .bits_per_sample = 16,
-        .channel = 2,
-        .channel_mask = ESP_CODEC_DEV_MAKE_CHANNEL_MASK(1),
-        .sample_rate = (uint32_t)output_sample_rate_,
-        .mclk_multiple = 0,
-    };
-    ESP_ERROR_CHECK(esp_codec_dev_open(input_dev_, &fs));
-    ESP_ERROR_CHECK(esp_codec_dev_set_in_gain(input_dev_, 27.0));
-}
-
-void SensecapAudioCodec::OpenOutputDev() {
-    esp_codec_dev_sample_info_t fs = {
-        .bits_per_sample = 16,
-        .channel = 1,
-        .channel_mask = 0,
-        .sample_rate = (uint32_t)output_sample_rate_,
-        .mclk_multiple = 0,
-    };
-    ESP_ERROR_CHECK(esp_codec_dev_open(output_dev_, &fs));
-    ESP_ERROR_CHECK(esp_codec_dev_set_out_vol(output_dev_, output_volume_));
 }
 
 void SensecapAudioCodec::EnableInput(bool enable) {
@@ -186,9 +175,17 @@ void SensecapAudioCodec::EnableInput(bool enable) {
         return;
     }
     if (enable) {
-        OpenInputDev();
+        esp_codec_dev_sample_info_t fs = {
+            .bits_per_sample = 16,
+            .channel = 2,
+            .channel_mask = ESP_CODEC_DEV_MAKE_CHANNEL_MASK(1),
+            .sample_rate = (uint32_t)output_sample_rate_,
+            .mclk_multiple = 0,
+        };
+        ESP_ERROR_CHECK(esp_codec_dev_open(input_dev_, &fs));
+        ESP_ERROR_CHECK(esp_codec_dev_set_in_gain(input_dev_, 27.0));
     } else {
-        esp_codec_dev_close(input_dev_);
+        ESP_ERROR_CHECK(esp_codec_dev_close(input_dev_));
     }
     AudioCodec::EnableInput(enable);
 }
@@ -199,14 +196,29 @@ void SensecapAudioCodec::EnableOutput(bool enable) {
         return;
     }
     if (enable) {
-        OpenOutputDev();
+        // Play 16bit 1 channel
+        esp_codec_dev_sample_info_t fs = {
+            .bits_per_sample = 16,
+            .channel = 1,
+            .channel_mask = 0,
+            .sample_rate = (uint32_t)output_sample_rate_,
+            .mclk_multiple = 0,
+        };
+        ESP_ERROR_CHECK(esp_codec_dev_open(output_dev_, &fs));
+        ESP_ERROR_CHECK(esp_codec_dev_set_out_vol(output_dev_, output_volume_));
         if (pa_pin_ != GPIO_NUM_NC) {
             gpio_set_level(pa_pin_, 1);
         }
     } else {
-        esp_codec_dev_close(output_dev_);
+        ESP_ERROR_CHECK(esp_codec_dev_close(output_dev_));
         if (pa_pin_ != GPIO_NUM_NC) {
             gpio_set_level(pa_pin_, 0);
+        }
+        // TX is the I2S master and drives BCLK/WS for the ES7243E mic; closing the
+        // output disables it, so re-enable to keep the clocks running for capture.
+        esp_err_t ret = i2s_channel_enable(tx_handle_);
+        if (ret != ESP_OK && ret != ESP_ERR_INVALID_STATE) {  // INVALID_STATE: still enabled
+            ESP_LOGW(TAG, "Failed to keep TX clock running: %s", esp_err_to_name(ret));
         }
     }
     AudioCodec::EnableOutput(enable);
@@ -215,15 +227,24 @@ void SensecapAudioCodec::EnableOutput(bool enable) {
 int SensecapAudioCodec::Read(int16_t* dest, int samples) {
     std::lock_guard<std::mutex> lock(data_if_mutex_);
     if (input_enabled_) {
-        ESP_ERROR_CHECK_WITHOUT_ABORT(esp_codec_dev_read(input_dev_, (void*)dest, samples * sizeof(int16_t)));
+        esp_err_t ret = esp_codec_dev_read(input_dev_, (void*)dest, samples * sizeof(int16_t));
+        if (ret != ESP_CODEC_DEV_OK) {
+            std::memset(dest, 0, samples * sizeof(int16_t));
+            return 0;
+        }
+    } else {
+        std::memset(dest, 0, samples * sizeof(int16_t));
     }
     return samples;
 }
 
 int SensecapAudioCodec::Write(const int16_t* data, int samples) {
-    std::lock_guard<std::mutex> lock(data_if_mutex_);
-    if (output_enabled_) {
-        ESP_ERROR_CHECK_WITHOUT_ABORT(esp_codec_dev_write(output_dev_, (void*)data, samples * sizeof(int16_t)));
+    {
+        std::lock_guard<std::mutex> lock(data_if_mutex_);
+        if (output_enabled_) {
+            ESP_ERROR_CHECK_WITHOUT_ABORT(esp_codec_dev_write(output_dev_, (void*)data, samples * sizeof(int16_t)));
+        }
     }
+    RemoteDisplay::GetInstance()->ForwardPcmAudio(data, samples, output_sample_rate_);
     return samples;
 }

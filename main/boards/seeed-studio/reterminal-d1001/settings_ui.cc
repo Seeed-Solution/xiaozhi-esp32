@@ -4,17 +4,21 @@
 #include "audio/audio_codec.h"
 #include "board.h"
 #include "settings.h"
+#include "display/lvgl_display/lvgl_theme.h"
 
 #include <esp_log.h>
-#include <esp_wifi.h>
+#include <esp_netif.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <material_symbols.h>
+#include <nvs.h>
+#include <ota_url.h>
 #include <ssid_manager.h>
 #include <wifi_manager.h>
 
 #include <algorithm>
 #include <cstdio>
+#include <string_view>
 
 #define TAG "SettingsUI"
 
@@ -24,22 +28,76 @@ constexpr int kMaxScanResults = 20;
 constexpr int kRotationChoices[] = {0, 90, 180, 270};
 
 // Layout constants for the 800x1280 panel.
-constexpr int kHeaderHeight = 96;
+constexpr int kHeaderHeight = 104;
 constexpr int kIconButtonSize = 64;
-constexpr int kRowHeight = 96;
-constexpr int kButtonHeight = 72;
-constexpr int kCardRadius = 16;
-constexpr int kSliderHeight = 56;  // fat enough to drag with a finger
-constexpr int kKeyboardHeight = 360;  // four rows of ~84 px keys
-constexpr int kGap = 16;
+constexpr int kRowHeight = 104;
+constexpr int kButtonHeight = 76;
+constexpr int kCardRadius = 20;
+constexpr int kButtonRadius = 16;
+constexpr int kSliderHeight = 20;
+constexpr int kKeyboardHeight = 380;  // four rows of ~90 px keys
+constexpr int kGap = 20;
+constexpr int kBottomBarHeight = 32;
 
-// Accent used for primary actions and the selected state. Fixed values so they
-// read the same on the light and the dark theme, both of which the device can
-// switch to at runtime.
-constexpr uint32_t kAccentColor = 0x2F6BFF;
-constexpr uint32_t kDangerColor = 0xD64545;
-constexpr uint32_t kSuccessColor = 0x2E9E5B;
+// Shared motion tokens. One set of durations and curves keeps the overlay,
+// the page swaps and the press feedback feeling like one system.
+constexpr uint32_t kPanelInMs = 320;
+constexpr uint32_t kPanelOutMs = 240;
+constexpr uint32_t kPageInMs = 240;
+constexpr int32_t kPressScale = 250;  // 1/256 units -> 0.977
 
+// SenseCraft palette. The green is used as a surface, never as small text on a
+// light background: filled green surfaces carry ink-colored content, while
+// accent text/icons switch to a deeper green on the light theme.
+constexpr uint32_t kSenseCraftGreen = 0x8CC020;
+constexpr uint32_t kSenseCraftInk = 0x172126;
+constexpr uint32_t kDangerColor = 0xC02B38;
+constexpr uint32_t kSuccessColor = 0x2E7D32;
+
+// Settings overlay palettes. The overlay owns its background and surfaces, so
+// both themes are spelled out instead of being derived from screen styles.
+constexpr uint32_t kLightScreenBackground = 0xF2F4F7;
+constexpr uint32_t kLightSurface = 0xFFFFFF;
+constexpr uint32_t kLightSurfaceBorder = 0xD0D7DE;
+constexpr uint32_t kLightText = 0x1F2328;
+constexpr uint32_t kLightAccentInk = 0x1C3B14;
+constexpr uint32_t kLightBadge = 0xEAEFF2;
+
+constexpr uint32_t kDarkScreenBackground = 0x121517;
+constexpr uint32_t kDarkSurface = 0x1C2128;
+constexpr uint32_t kDarkSurfaceBorder = 0x30363D;
+constexpr uint32_t kDarkText = 0xF0F6FC;
+constexpr uint32_t kDarkAccentInk = 0x9ED13A;
+constexpr uint32_t kDarkBadge = 0x283238;
+
+lv_color_t AccentColor() { return lv_color_hex(kSenseCraftGreen); }
+
+// Shared press motion. The pivot must be centered explicitly: LVGL's default
+// is the object's top-left corner, which makes the shrink look like the card
+// is sliding instead of being pushed in.
+void ApplyPressMotion(lv_obj_t* obj) {
+    lv_obj_set_style_transform_pivot_x(obj, LV_PCT(50), 0);
+    lv_obj_set_style_transform_pivot_y(obj, LV_PCT(50), 0);
+    lv_obj_set_style_translate_y(obj, 1, LV_STATE_PRESSED);
+    lv_obj_set_style_transform_scale(obj, kPressScale, LV_STATE_PRESSED);
+}
+
+void ApplyPressFeedback(lv_obj_t* obj, lv_color_t base) {
+    lv_obj_set_style_bg_color(obj, lv_color_mix(AccentColor(), base, 46), LV_STATE_PRESSED);
+    lv_obj_set_style_border_color(obj, AccentColor(), LV_STATE_PRESSED);
+    lv_obj_set_style_border_width(obj, 2, LV_STATE_PRESSED);
+    ApplyPressMotion(obj);
+}
+
+void AnimRootY(void* var, int32_t value) { lv_obj_set_y(static_cast<lv_obj_t*>(var), value); }
+
+void AnimOpa(void* var, int32_t value) {
+    lv_obj_set_style_opa(static_cast<lv_obj_t*>(var), (lv_opa_t)value, 0);
+}
+
+void AnimTranslateY(void* var, int32_t value) {
+    lv_obj_set_style_translate_y(static_cast<lv_obj_t*>(var), value, 0);
+}
 
 // --- Phone-style keyboard -------------------------------------------------
 //
@@ -92,6 +150,8 @@ const lv_buttonmatrix_ctrl_t kKeyboardSpecialCtrl[] = {
 struct ScanTaskArgs {
     SettingsUi* ui;
     uint32_t generation;
+    SettingsUi::ScanCallback scan_cb;
+    std::shared_ptr<SettingsUi::ScanLifetime> lifetime;
 };
 
 const char* SignalIcon(int8_t rssi) {
@@ -107,17 +167,166 @@ const char* SignalIcon(int8_t rssi) {
     return MATERIAL_SYMBOLS_WIFI_OFF;
 }
 
+const char* VolumeGlyph(int value) {
+    if (value <= 0) {
+        return MATERIAL_SYMBOLS_VOLUME_OFF;
+    }
+    if (value < 45) {
+        return MATERIAL_SYMBOLS_VOLUME_DOWN;
+    }
+    return MATERIAL_SYMBOLS_VOLUME_UP;
+}
+
+std::string TrimAsciiWhitespace(std::string_view text) {
+    const char* whitespace = " \t\r\n";
+    auto start = text.find_first_not_of(whitespace);
+    if (start == std::string_view::npos) {
+        return "";
+    }
+    auto end = text.find_last_not_of(whitespace);
+    return std::string(text.substr(start, end - start + 1));
+}
+
+bool ReadNvsString(nvs_handle_t handle, const char* key, std::string& out) {
+    size_t required_size = 0;
+    esp_err_t err = nvs_get_str(handle, key, nullptr, &required_size);
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
+        out.clear();
+        return true;
+    }
+    if (err != ESP_OK || required_size == 0) {
+        return false;
+    }
+    std::vector<char> buf(required_size);
+    err = nvs_get_str(handle, key, buf.data(), &required_size);
+    if (err != ESP_OK) {
+        return false;
+    }
+    out.assign(buf.data());
+    while (!out.empty() && out.back() == '\0') {
+        out.pop_back();
+    }
+    return true;
+}
+
+bool EraseProtocolCaches() {
+    bool ok = true;
+    for (const char* ns : {"websocket", "mqtt"}) {
+        nvs_handle_t handle = 0;
+        esp_err_t err = nvs_open(ns, NVS_READWRITE, &handle);
+        if (err == ESP_OK) {
+            esp_err_t erase_err = nvs_erase_all(handle);
+            if (erase_err == ESP_OK) {
+                esp_err_t commit_err = nvs_commit(handle);
+                if (commit_err != ESP_OK) {
+                    ESP_LOGW(TAG, "Failed to commit NVS namespace %s: %s", ns,
+                             esp_err_to_name(commit_err));
+                    ok = false;
+                }
+            } else {
+                ESP_LOGW(TAG, "Failed to erase NVS namespace %s: %s", ns,
+                         esp_err_to_name(erase_err));
+                ok = false;
+            }
+            nvs_close(handle);
+        } else if (err != ESP_ERR_NVS_NOT_FOUND) {
+            ESP_LOGW(TAG, "Failed to open NVS namespace %s: %s", ns, esp_err_to_name(err));
+            ok = false;
+        }
+    }
+    return ok;
+}
+
+bool SaveOtaUrlForReboot(const std::string& new_url, std::string& out_error) {
+    if (Application::GetInstance().GetDeviceState() == kDeviceStateUpgrading) {
+        out_error = "正在升级固件，请稍后再试";
+        return false;
+    }
+
+    nvs_handle_t handle = 0;
+    esp_err_t err = nvs_open("wifi", NVS_READWRITE, &handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to open NVS wifi: %s", esp_err_to_name(err));
+        out_error = "保存服务地址失败，请重试";
+        return false;
+    }
+
+    std::string old_url;
+    if (!ReadNvsString(handle, "ota_url", old_url)) {
+        nvs_close(handle);
+        out_error = "保存服务地址失败，请重试";
+        return false;
+    }
+
+    uint8_t dirty = 0;
+    err = nvs_get_u8(handle, "ota_dirty", &dirty);
+    if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND) {
+        nvs_close(handle);
+        out_error = "保存服务地址失败，请重试";
+        return false;
+    }
+
+    const bool need_invalidate = (new_url != old_url) || (dirty != 0);
+    if (need_invalidate) {
+        err = nvs_set_u8(handle, "ota_dirty", 1);
+        if (err != ESP_OK) {
+            nvs_close(handle);
+            out_error = "保存服务地址失败，请重试";
+            return false;
+        }
+    }
+
+    err = nvs_set_str(handle, "ota_url", new_url.c_str());
+    if (err != ESP_OK) {
+        nvs_close(handle);
+        out_error = "保存服务地址失败，请重试";
+        return false;
+    }
+
+    err = nvs_commit(handle);
+    nvs_close(handle);
+    if (err != ESP_OK) {
+        out_error = "保存服务地址失败，请重试";
+        return false;
+    }
+
+    if (need_invalidate) {
+        if (!EraseProtocolCaches()) {
+            out_error = "清理旧服务缓存失败，请重试";
+            return false;
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 SettingsUi::SettingsUi(LcdDisplay* display, ConnectCallback connect_cb, CloseCallback close_cb)
     : display_(display), connect_cb_(std::move(connect_cb)), close_cb_(std::move(close_cb)) {}
 
 SettingsUi::~SettingsUi() {
+    is_open_.store(false);
+    closing_.store(true);
+    operation_active_ = false;
+    connect_generation_++;
+    scan_generation_++;
+    scan_in_progress_.store(false);
+    if (scan_lifetime_ != nullptr) {
+        std::lock_guard<std::mutex> lock(scan_lifetime_->mu);
+        scan_lifetime_->alive = false;
+    }
     lv_async_call_cancel(AsyncThunk, this);
+    {
+        std::lock_guard<std::mutex> lock(async_mutex_);
+        pending_actions_.clear();
+        async_scheduled_ = false;
+    }
     if (root_ != nullptr) {
+        lv_anim_delete(root_, nullptr);
         lv_obj_delete(root_);
         root_ = nullptr;
     }
+    retired_pages_.clear();
 }
 
 // ---------------------------------------------------------------------------
@@ -132,9 +341,16 @@ void SettingsUi::EventThunk(lv_event_t* event) {
     SettingsUi* ui = ctx->ui;
     // Page transitions delete the object that is currently dispatching this
     // event, so run them from the async queue instead of inside the callback.
-    ui->pending_actions_.push_back({ctx->action, ctx->index});
-    if (!ui->async_scheduled_) {
-        ui->async_scheduled_ = true;
+    bool schedule_async = false;
+    {
+        std::lock_guard<std::mutex> lock(ui->async_mutex_);
+        ui->pending_actions_.push_back({ctx->action, ctx->index});
+        if (!ui->async_scheduled_) {
+            ui->async_scheduled_ = true;
+            schedule_async = true;
+        }
+    }
+    if (schedule_async) {
         lv_async_call(AsyncThunk, ui);
     }
 }
@@ -144,12 +360,48 @@ void SettingsUi::AsyncThunk(void* arg) {
 }
 
 void SettingsUi::DrainPendingActions() {
-    async_scheduled_ = false;
     std::vector<std::pair<Action, int>> actions;
-    actions.swap(pending_actions_);
+    PendingScanResult scan_res;
+    PendingConnectResult conn_res;
+    {
+        std::lock_guard<std::mutex> lock(async_mutex_);
+        actions.swap(pending_actions_);
+        scan_res = std::move(pending_scan_result_);
+        conn_res = std::move(pending_connect_result_);
+        async_scheduled_ = false;
+    }
+
+    if (!is_open_.load() || closing_.load()) {
+        scan_in_progress_.store(false);
+        return;
+    }
+
     for (const auto& action : actions) {
-        HandleAction(action.first, action.second);
-        if (root_ == nullptr) {
+        if (action.first == Action::WifiScanComplete) {
+            scan_in_progress_.store(false);
+            if (scan_res.generation == scan_generation_.load() &&
+                wifi_state_ == WifiSettingsState::Scanning) {
+                scan_results_ = std::move(scan_res.results);
+                scan_error_ = scan_res.error;
+                ShowWifiList();
+            }
+        } else if (action.first == Action::WifiConnectComplete) {
+            if (conn_res.generation == connect_generation_.load()) {
+                operation_active_ = false;
+                if (wifi_state_ == WifiSettingsState::Connecting) {
+                    ESP_LOGI(TAG, "%s: %s", conn_res.success ? "Success" : "Failed",
+                             conn_res.message.c_str());
+                    if (conn_res.success && conn_res.reboot_required) {
+                        ShowRebooting("连接成功", conn_res.message.c_str());
+                    } else {
+                        ShowResult(conn_res.success, conn_res.message.c_str());
+                    }
+                }
+            }
+        } else {
+            HandleAction(action.first, action.second);
+        }
+        if (root_ == nullptr || !is_open_.load() || closing_.load()) {
             break;
         }
     }
@@ -173,6 +425,7 @@ void SettingsUi::VolumeSliderThunk(lv_event_t* event) {
     if (ui->volume_value_ != nullptr) {
         lv_label_set_text_fmt(ui->volume_value_, "%d%%", value);
     }
+    ui->UpdateVolumeIcon(value);
     lv_event_code_t code = lv_event_get_code(event);
     if (code != LV_EVENT_RELEASED && code != LV_EVENT_PRESS_LOST) {
         return;
@@ -198,14 +451,61 @@ const lv_font_t* SettingsUi::IconFont(bool large) const {
     return nullptr;
 }
 
-lv_color_t SettingsUi::CardColor() const {
-    // Derived from the screen background so cards follow the active theme:
-    // lifted on a dark background, darkened on a light one.
-    lv_color_t bg = lv_obj_get_style_bg_color(lv_screen_active(), LV_PART_MAIN);
-    if (lv_color_brightness(bg) > 128) {
-        return lv_color_darken(bg, 24);
+lv_color_t SettingsUi::CardColor() const { return SurfaceColor(); }
+
+bool SettingsUi::IsLightTheme() const {
+    // LcdDisplay::SetTheme() updates the active screen's text colour but not
+    // its background, so reading the screen style reports the theme that was
+    // active at SetupUI() time. Display::GetTheme() is the live source of
+    // truth and is what survives a runtime theme switch.
+    Theme* theme = display_ != nullptr ? display_->GetTheme() : nullptr;
+    if (theme != nullptr) {
+        return theme->name() == "light";
     }
-    return lv_color_lighten(bg, 40);
+    Settings settings("display", false);
+    return settings.GetString("theme", "light") == "light";
+}
+
+lv_color_t SettingsUi::ScreenBackground() const {
+    return lv_color_hex(IsLightTheme() ? kLightScreenBackground : kDarkScreenBackground);
+}
+
+lv_color_t SettingsUi::ThemeTextColor() const {
+    return lv_color_hex(IsLightTheme() ? kLightText : kDarkText);
+}
+
+lv_color_t SettingsUi::AccentInkColor() const {
+    return lv_color_hex(IsLightTheme() ? kLightAccentInk : kDarkAccentInk);
+}
+
+lv_color_t SettingsUi::SurfaceColor() const {
+    return lv_color_hex(IsLightTheme() ? kLightSurface : kDarkSurface);
+}
+
+lv_color_t SettingsUi::SurfaceBorderColor() const {
+    return lv_color_hex(IsLightTheme() ? kLightSurfaceBorder : kDarkSurfaceBorder);
+}
+
+lv_color_t SettingsUi::RaisedSurfaceColor() const {
+    lv_color_t surface = SurfaceColor();
+    return IsLightTheme() ? lv_color_darken(surface, 10) : lv_color_lighten(surface, 18);
+}
+
+lv_color_t SettingsUi::AccentWashStrongColor() const {
+    return lv_color_mix(AccentColor(), SurfaceColor(), 54);
+}
+
+lv_color_t SettingsUi::PressedSurfaceColor() const {
+    return lv_color_mix(AccentColor(), SurfaceColor(), 46);
+}
+
+lv_color_t SettingsUi::TrackColor() const {
+    lv_color_t surface = SurfaceColor();
+    return IsLightTheme() ? lv_color_darken(surface, 22) : lv_color_lighten(surface, 18);
+}
+
+lv_color_t SettingsUi::IconBadgeNeutralColor() const {
+    return lv_color_hex(IsLightTheme() ? kLightBadge : kDarkBadge);
 }
 
 lv_obj_t* SettingsUi::MakeIconLabel(lv_obj_t* parent, const char* glyph, bool large) {
@@ -220,77 +520,211 @@ lv_obj_t* SettingsUi::MakeIconLabel(lv_obj_t* parent, const char* glyph, bool la
 }
 
 void SettingsUi::RefreshIconFonts() {
-    for (const auto& entry : icon_labels_) {
-        const lv_font_t* font = IconFont(entry.second);
-        if (font != nullptr) {
-            lv_obj_set_style_text_font(entry.first, font, 0);
+    auto refresh = [this](const std::vector<std::pair<lv_obj_t*, bool>>& labels) {
+        for (const auto& entry : labels) {
+            const lv_font_t* font = IconFont(entry.second);
+            if (font != nullptr) {
+                lv_obj_set_style_text_font(entry.first, font, 0);
+            }
+        }
+    };
+    refresh(icon_labels_);
+    // Retired pages are still visible during the cross-fade, so their icon
+    // labels must also move to the new font before the old one is freed.
+    for (const auto& page : retired_pages_) {
+        refresh(page->icon_labels);
+    }
+}
+
+lv_obj_t* SettingsUi::MakeIconBadge(lv_obj_t* parent, const char* glyph, bool large) {
+    const int size = large ? 52 : 42;
+    lv_obj_t* badge = lv_obj_create(parent);
+    lv_obj_remove_style_all(badge);
+    lv_obj_set_size(badge, size, size);
+    lv_obj_set_style_radius(badge, large ? 16 : 13, 0);
+    lv_obj_set_style_bg_color(badge, AccentWashStrongColor(), 0);
+    lv_obj_set_style_bg_opa(badge, LV_OPA_COVER, 0);
+    lv_obj_remove_flag(badge, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(badge, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scrollbar_mode(badge, LV_SCROLLBAR_MODE_OFF);
+
+    lv_obj_t* label = MakeIconLabel(badge, glyph, large);
+    lv_obj_set_style_text_color(label, AccentInkColor(), 0);
+    lv_obj_center(label);
+    return badge;
+}
+
+lv_obj_t* SettingsUi::MakeIconButton(lv_obj_t* parent, const char* glyph, Action action) {
+    lv_obj_t* button = lv_button_create(parent);
+    lv_obj_set_size(button, kIconButtonSize, kIconButtonSize);
+    lv_obj_set_style_radius(button, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(button, CardColor(), 0);
+    lv_obj_set_style_bg_opa(button, LV_OPA_90, 0);
+    lv_obj_set_style_border_width(button, 1, 0);
+    lv_obj_set_style_border_color(button, SurfaceBorderColor(), 0);
+    lv_obj_set_style_shadow_width(button, 0, 0);
+    lv_obj_set_style_text_color(button, ThemeTextColor(), 0);
+    lv_obj_set_style_text_color(button, AccentInkColor(), LV_STATE_PRESSED);
+    ApplyPressFeedback(button, CardColor());
+    lv_obj_t* icon = MakeIconLabel(button, glyph, false);
+    lv_obj_set_style_text_color(icon, ThemeTextColor(), 0);
+    lv_obj_center(icon);
+    Bind(button, action);
+    return button;
+}
+
+lv_obj_t* SettingsUi::MakeSectionLabel(lv_obj_t* parent, const char* text) {
+    lv_obj_t* label = lv_label_create(parent);
+    lv_label_set_text(label, text);
+    lv_obj_set_style_text_color(label, AccentInkColor(), 0);
+    lv_obj_set_style_text_opa(label, LV_OPA_80, 0);
+    lv_obj_set_style_pad_left(label, 4, 0);
+    lv_obj_set_style_pad_top(label, 8, 0);
+    return label;
+}
+
+void SettingsUi::RetireCurrentPage() {
+    if (header_ == nullptr && body_ == nullptr) {
+        return;
+    }
+    auto page = std::unique_ptr<RetiredPage>(new RetiredPage{
+        this, header_, body_, std::move(event_ctx_), std::move(icon_labels_)});
+    header_ = nullptr;
+    body_ = nullptr;
+    textarea_ = nullptr;
+    ota_status_label_ = nullptr;
+    static_status_label_ = nullptr;
+    for (auto*& ta : static_ta_) {
+        ta = nullptr;
+    }
+    keyboard_ = nullptr;
+    volume_slider_ = nullptr;
+    volume_value_ = nullptr;
+    volume_icon_ = nullptr;
+    AnimateRetired(page.get());
+    retired_pages_.push_back(std::move(page));
+}
+
+void SettingsUi::AnimateRetired(RetiredPage* page) {
+    if (page == nullptr) {
+        return;
+    }
+    lv_obj_t* targets[] = {page->header, page->body};
+    lv_obj_t* completion_target = page->body != nullptr ? page->body : page->header;
+    for (lv_obj_t* target : targets) {
+        if (target == nullptr) {
+            continue;
+        }
+        lv_anim_t anim;
+        lv_anim_init(&anim);
+        lv_anim_set_var(&anim, target);
+        lv_anim_set_duration(&anim, 160);
+        lv_anim_set_path_cb(&anim, lv_anim_path_ease_in);
+        lv_anim_set_values(&anim, LV_OPA_COVER, LV_OPA_TRANSP);
+        lv_anim_set_exec_cb(&anim, AnimOpa);
+        if (target == completion_target) {
+            lv_anim_set_completed_cb(&anim, RetiredDoneThunk);
+            lv_anim_set_user_data(&anim, page);
+        }
+        lv_anim_start(&anim);
+    }
+}
+
+void SettingsUi::RetiredDoneThunk(lv_anim_t* anim) {
+    auto* page = static_cast<RetiredPage*>(anim->user_data);
+    if (page == nullptr || page->ui == nullptr) {
+        return;
+    }
+    SettingsUi* ui = page->ui;
+    if (page->body != nullptr) {
+        lv_obj_delete(page->body);
+        page->body = nullptr;
+    }
+    if (page->header != nullptr) {
+        lv_obj_delete(page->header);
+        page->header = nullptr;
+    }
+    for (auto it = ui->retired_pages_.begin(); it != ui->retired_pages_.end(); ++it) {
+        if (it->get() == page) {
+            ui->retired_pages_.erase(it);
+            break;
         }
     }
 }
 
-void SettingsUi::ClearPage() {
-    if (body_ != nullptr) {
-        lv_obj_delete(body_);
-        body_ = nullptr;
-    }
-    if (header_ != nullptr) {
-        lv_obj_delete(header_);
-        header_ = nullptr;
-    }
-    textarea_ = nullptr;
-    keyboard_ = nullptr;
-    volume_slider_ = nullptr;
-    volume_value_ = nullptr;
-    icon_labels_.clear();
-    event_ctx_.clear();
-}
-
-lv_obj_t* SettingsUi::BuildPage(const char* title, Action back_action, bool with_refresh) {
-    ClearPage();
+lv_obj_t* SettingsUi::BuildPage(const char* title, Action back_action, bool with_refresh, bool with_back) {
+    RetireCurrentPage();
 
     header_ = lv_obj_create(root_);
     lv_obj_remove_style_all(header_);
     lv_obj_set_size(header_, LV_PCT(100), kHeaderHeight);
     lv_obj_align(header_, LV_ALIGN_TOP_MID, 0, 0);
-    lv_obj_set_style_pad_hor(header_, kGap, 0);
+    lv_obj_set_style_pad_hor(header_, kGap + 4, 0);
     lv_obj_set_style_pad_column(header_, kGap, 0);
     lv_obj_set_flex_flow(header_, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(header_, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
-                          LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_flex_align(header_, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_scrollbar_mode(header_, LV_SCROLLBAR_MODE_OFF);
 
-    lv_obj_t* back = lv_button_create(header_);
-    lv_obj_set_size(back, kIconButtonSize, kIconButtonSize);
-    lv_obj_set_style_radius(back, kIconButtonSize / 2, 0);
-    lv_obj_set_style_bg_color(back, CardColor(), 0);
-    lv_obj_set_style_shadow_width(back, 0, 0);
-    lv_obj_center(MakeIconLabel(back, MATERIAL_SYMBOLS_ARROW_BACK, false));
-    Bind(back, back_action);
+    if (with_back) {
+        MakeIconButton(header_, MATERIAL_SYMBOLS_ARROW_BACK, back_action);
+    }
 
     lv_obj_t* title_label = lv_label_create(header_);
     lv_label_set_text(title_label, title);
+    lv_obj_set_style_text_color(title_label, ThemeTextColor(), 0);
     lv_obj_set_flex_grow(title_label, 1);
     lv_label_set_long_mode(title_label, LV_LABEL_LONG_DOT);
 
     if (with_refresh) {
-        lv_obj_t* refresh = lv_button_create(header_);
-        lv_obj_set_size(refresh, kIconButtonSize, kIconButtonSize);
-        lv_obj_set_style_radius(refresh, kIconButtonSize / 2, 0);
-        lv_obj_set_style_bg_color(refresh, CardColor(), 0);
-        lv_obj_set_style_shadow_width(refresh, 0, 0);
-        lv_obj_center(MakeIconLabel(refresh, MATERIAL_SYMBOLS_REFRESH, false));
-        Bind(refresh, Action::WifiRescan);
+        MakeIconButton(header_, MATERIAL_SYMBOLS_REFRESH, Action::WifiRescan);
     }
 
     body_ = lv_obj_create(root_);
     lv_obj_remove_style_all(body_);
-    lv_obj_set_size(body_, LV_PCT(100), LV_VER_RES - kHeaderHeight);
+    lv_obj_set_size(body_, LV_PCT(100), LV_VER_RES - kHeaderHeight - kBottomBarHeight);
     lv_obj_align(body_, LV_ALIGN_TOP_MID, 0, kHeaderHeight);
-    lv_obj_set_style_pad_all(body_, kGap, 0);
+    lv_obj_set_style_pad_all(body_, kGap + 4, 0);
     lv_obj_set_style_pad_row(body_, kGap, 0);
     lv_obj_set_flex_flow(body_, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_scrollbar_mode(body_, LV_SCROLLBAR_MODE_OFF);
+
+    lv_obj_add_flag(header_, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(header_, OnSwipeUpGesture, LV_EVENT_ALL, this);
+
+    AnimatePageIn(header_, body_);
     return body_;
+}
+
+void SettingsUi::AnimatePageIn(lv_obj_t* header, lv_obj_t* body) {
+    lv_obj_t* targets[] = {header, body};
+    for (int i = 0; i < 2; i++) {
+        lv_obj_t* target = targets[i];
+        if (target == nullptr) {
+            continue;
+        }
+        lv_obj_set_style_opa(target, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_translate_y(target, 14, 0);
+
+        lv_anim_t opa;
+        lv_anim_init(&opa);
+        lv_anim_set_var(&opa, target);
+        lv_anim_set_delay(&opa, i == 0 ? 0 : 20);
+        lv_anim_set_duration(&opa, kPageInMs);
+        lv_anim_set_path_cb(&opa, lv_anim_path_ease_out);
+        lv_anim_set_values(&opa, LV_OPA_TRANSP, LV_OPA_COVER);
+        lv_anim_set_exec_cb(&opa, AnimOpa);
+        lv_anim_start(&opa);
+
+        lv_anim_t slide;
+        lv_anim_init(&slide);
+        lv_anim_set_var(&slide, target);
+        lv_anim_set_delay(&slide, i == 0 ? 0 : 20);
+        lv_anim_set_duration(&slide, kPageInMs);
+        lv_anim_set_path_cb(&slide, lv_anim_path_ease_out);
+        lv_anim_set_values(&slide, 14, 0);
+        lv_anim_set_exec_cb(&slide, AnimTranslateY);
+        lv_anim_start(&slide);
+    }
 }
 
 lv_obj_t* SettingsUi::MakeScrollArea(lv_obj_t* parent) {
@@ -299,25 +733,40 @@ lv_obj_t* SettingsUi::MakeScrollArea(lv_obj_t* parent) {
     lv_obj_set_width(area, LV_PCT(100));
     lv_obj_set_flex_grow(area, 1);
     lv_obj_set_flex_flow(area, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_style_pad_row(area, 12, 0);
+    lv_obj_set_style_pad_row(area, 8, 0);
+    lv_obj_set_style_pad_right(area, 4, 0);
     lv_obj_set_scroll_dir(area, LV_DIR_VER);
+    lv_obj_add_flag(area, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_scrollbar_mode(area, LV_SCROLLBAR_MODE_AUTO);
+    lv_obj_set_style_width(area, 6, LV_PART_SCROLLBAR);
+    lv_obj_set_style_radius(area, 3, LV_PART_SCROLLBAR);
+    lv_obj_set_style_bg_color(area, AccentColor(), LV_PART_SCROLLBAR);
+    lv_obj_set_style_bg_opa(area, LV_OPA_40, LV_PART_SCROLLBAR);
     return area;
 }
 
-lv_obj_t* SettingsUi::MakeKeyboard(lv_obj_t* parent, lv_obj_t* textarea, Action ready_action) {
+lv_obj_t* SettingsUi::MakeKeyboard(lv_obj_t* parent, lv_obj_t* textarea, Action ready_action,
+                                   bool push_to_bottom) {
     // Push the keyboard to the bottom of the flex column instead of letting it
     // stretch over the whole remaining height (the default stretched every key
     // to ~200 px with the 14 px default font).
-    lv_obj_t* spacer = lv_obj_create(parent);
-    lv_obj_remove_style_all(spacer);
-    lv_obj_set_width(spacer, LV_PCT(100));
-    lv_obj_set_flex_grow(spacer, 1);
-    lv_obj_remove_flag(spacer, LV_OBJ_FLAG_CLICKABLE);
+    if (push_to_bottom) {
+        lv_obj_t* spacer = lv_obj_create(parent);
+        lv_obj_remove_style_all(spacer);
+        lv_obj_set_width(spacer, LV_PCT(100));
+        lv_obj_set_flex_grow(spacer, 1);
+        lv_obj_remove_flag(spacer, LV_OBJ_FLAG_CLICKABLE);
+    }
 
     lv_obj_t* kb = lv_keyboard_create(parent);
     lv_obj_set_width(kb, LV_PCT(100));
-    lv_obj_set_height(kb, kKeyboardHeight);
+    // Landscape (800 px tall) cannot afford the full portrait keyboard: keep
+    // the form scrollable instead of pushing its fields off screen.
+    int keyboard_height = LV_VER_RES / 3;
+    if (keyboard_height > kKeyboardHeight) {
+        keyboard_height = kKeyboardHeight;
+    }
+    lv_obj_set_height(kb, keyboard_height);
     lv_obj_set_style_bg_opa(kb, LV_OPA_TRANSP, LV_PART_MAIN);
     lv_obj_set_style_border_width(kb, 0, LV_PART_MAIN);
     lv_obj_set_style_pad_all(kb, 4, LV_PART_MAIN);
@@ -332,21 +781,27 @@ lv_obj_t* SettingsUi::MakeKeyboard(lv_obj_t* parent, lv_obj_t* textarea, Action 
     if (font != nullptr) {
         lv_obj_set_style_text_font(kb, font, LV_PART_ITEMS);
     }
+    lv_obj_set_style_text_color(kb, ThemeTextColor(), LV_PART_ITEMS);
     const lv_color_t card = CardColor();
-    const lv_color_t function_key = lv_color_brightness(card) > 128
-                                        ? lv_color_darken(card, 32)
-                                        : lv_color_lighten(card, 48);
-    const lv_color_t pressed = lv_color_mix(lv_color_hex(kAccentColor), card, 90);
-    lv_obj_set_style_radius(kb, 12, LV_PART_ITEMS);
+    const lv_color_t function_key = RaisedSurfaceColor();
+    const lv_color_t pressed = lv_color_mix(AccentColor(), card, 64);
+    lv_obj_set_style_radius(kb, 14, LV_PART_ITEMS);
     lv_obj_set_style_shadow_width(kb, 0, LV_PART_ITEMS);
+    lv_obj_set_style_border_width(kb, 1, LV_PART_ITEMS);
+    lv_obj_set_style_border_color(kb, SurfaceBorderColor(), LV_PART_ITEMS);
     lv_obj_set_style_bg_color(kb, card, LV_PART_ITEMS);
-    lv_obj_set_style_bg_opa(kb, LV_OPA_COVER, LV_PART_ITEMS);
-    lv_obj_set_style_bg_color(kb, function_key,
-                              (lv_style_selector_t)LV_PART_ITEMS | (lv_style_selector_t)LV_STATE_CHECKED);
+    lv_obj_set_style_bg_opa(kb, LV_OPA_90, LV_PART_ITEMS);
+    lv_obj_set_style_bg_color(
+        kb, function_key,
+        (lv_style_selector_t)LV_PART_ITEMS | (lv_style_selector_t)LV_STATE_CHECKED);
+    lv_obj_set_style_bg_color(
+        kb, pressed, (lv_style_selector_t)LV_PART_ITEMS | (lv_style_selector_t)LV_STATE_PRESSED);
+    lv_obj_set_style_border_color(
+        kb, AccentColor(),
+        (lv_style_selector_t)LV_PART_ITEMS | (lv_style_selector_t)LV_STATE_PRESSED);
     lv_obj_set_style_bg_color(kb, pressed,
-                              (lv_style_selector_t)LV_PART_ITEMS | (lv_style_selector_t)LV_STATE_PRESSED);
-    lv_obj_set_style_bg_color(kb, pressed,
-                              (lv_style_selector_t)LV_PART_ITEMS | (lv_style_selector_t)LV_STATE_PRESSED |
+                              (lv_style_selector_t)LV_PART_ITEMS |
+                                  (lv_style_selector_t)LV_STATE_PRESSED |
                                   (lv_style_selector_t)LV_STATE_CHECKED);
 
     lv_keyboard_set_map(kb, LV_KEYBOARD_MODE_TEXT_LOWER, kKeyboardLowerMap, kKeyboardLowerCtrl);
@@ -367,14 +822,19 @@ lv_obj_t* SettingsUi::MakeCard(lv_obj_t* parent) {
     lv_obj_set_width(card, LV_PCT(100));
     lv_obj_set_height(card, kRowHeight);
     lv_obj_set_style_bg_color(card, CardColor(), 0);
-    lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
-    lv_obj_set_style_bg_opa(card, LV_OPA_70, LV_STATE_PRESSED);
+    lv_obj_set_style_bg_opa(card, LV_OPA_90, 0);
     lv_obj_set_style_radius(card, kCardRadius, 0);
-    lv_obj_set_style_pad_hor(card, 20, 0);
-    lv_obj_set_style_pad_column(card, 20, 0);
+    lv_obj_set_style_border_width(card, 1, 0);
+    lv_obj_set_style_border_color(card, SurfaceBorderColor(), 0);
+    lv_obj_set_style_border_opa(card, LV_OPA_60, 0);
+    lv_obj_set_style_pad_hor(card, 22, 0);
+    lv_obj_set_style_pad_column(card, 18, 0);
     lv_obj_set_flex_flow(card, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(card, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_scrollbar_mode(card, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(card, LV_OBJ_FLAG_SCROLL_CHAIN_VER);
+    ApplyPressFeedback(card, CardColor());
     return card;
 }
 
@@ -386,7 +846,7 @@ lv_obj_t* SettingsUi::MakeListItem(lv_obj_t* parent, const char* icon, const cha
     Bind(card, action, index);
 
     if (icon != nullptr) {
-        MakeIconLabel(card, icon, true);
+        MakeIconBadge(card, icon, true);
     }
 
     lv_obj_t* texts = lv_obj_create(card);
@@ -397,23 +857,27 @@ lv_obj_t* SettingsUi::MakeListItem(lv_obj_t* parent, const char* icon, const cha
     lv_obj_set_height(texts, LV_SIZE_CONTENT);
     lv_obj_set_flex_grow(texts, 1);
     lv_obj_set_flex_flow(texts, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(texts, 2, 0);
     lv_obj_set_scrollbar_mode(texts, LV_SCROLLBAR_MODE_OFF);
 
     lv_obj_t* title_label = lv_label_create(texts);
     lv_label_set_text(title_label, title);
     lv_obj_set_width(title_label, LV_PCT(100));
     lv_label_set_long_mode(title_label, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_color(title_label, ThemeTextColor(), 0);
 
     if (subtitle != nullptr && subtitle[0] != '\0') {
         lv_obj_t* subtitle_label = lv_label_create(texts);
         lv_label_set_text(subtitle_label, subtitle);
         lv_obj_set_width(subtitle_label, LV_PCT(100));
         lv_label_set_long_mode(subtitle_label, LV_LABEL_LONG_DOT);
-        lv_obj_set_style_opa(subtitle_label, LV_OPA_60, 0);
+        lv_obj_set_style_text_color(subtitle_label, ThemeTextColor(), 0);
+        lv_obj_set_style_text_opa(subtitle_label, LV_OPA_70, 0);
     }
 
     if (trailing_icon != nullptr) {
-        MakeIconLabel(card, trailing_icon, false);
+        lv_obj_t* trailing = MakeIconLabel(card, trailing_icon, false);
+        lv_obj_set_style_text_opa(trailing, LV_OPA_40, 0);
     }
     return card;
 }
@@ -423,15 +887,25 @@ lv_obj_t* SettingsUi::MakeTextButton(lv_obj_t* parent, const char* icon, const c
     lv_obj_t* button = lv_button_create(parent);
     lv_obj_set_width(button, LV_PCT(100));
     lv_obj_set_height(button, kButtonHeight);
-    lv_obj_set_style_radius(button, 12, 0);
+    lv_obj_set_style_radius(button, kButtonRadius, 0);
     lv_obj_set_style_shadow_width(button, 0, 0);
-    lv_obj_set_style_bg_color(button, primary ? lv_color_hex(kAccentColor) : CardColor(), 0);
+    lv_obj_set_style_border_width(button, 1, 0);
+    lv_obj_set_style_border_color(button, primary ? AccentColor() : SurfaceBorderColor(), 0);
+    lv_obj_set_style_border_opa(button, LV_OPA_60, 0);
+    lv_obj_set_style_bg_color(button, primary ? AccentColor() : CardColor(), 0);
+    lv_obj_set_style_bg_opa(button, LV_OPA_COVER, 0);
+    lv_obj_set_style_text_color(button, primary ? lv_color_hex(kSenseCraftInk) : ThemeTextColor(),
+                                0);
     if (primary) {
-        lv_obj_set_style_text_color(button, lv_color_hex(0xFFFFFF), 0);
+        lv_obj_set_style_bg_color(button, lv_color_darken(AccentColor(), 24), LV_STATE_PRESSED);
+        lv_obj_set_style_border_color(button, lv_color_darken(AccentColor(), 24), LV_STATE_PRESSED);
+    } else {
+        lv_obj_set_style_bg_color(button, PressedSurfaceColor(), LV_STATE_PRESSED);
+        lv_obj_set_style_border_color(button, AccentColor(), LV_STATE_PRESSED);
     }
+    ApplyPressMotion(button);
     lv_obj_set_flex_flow(button, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(button, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER,
-                          LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_flex_align(button, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_column(button, 12, 0);
     if (icon != nullptr) {
         MakeIconLabel(button, icon, false);
@@ -442,15 +916,52 @@ lv_obj_t* SettingsUi::MakeTextButton(lv_obj_t* parent, const char* icon, const c
     return button;
 }
 
+void SettingsUi::StyleTextArea(lv_obj_t* textarea) {
+    lv_obj_set_style_bg_color(textarea, CardColor(), 0);
+    lv_obj_set_style_bg_opa(textarea, LV_OPA_90, 0);
+    lv_obj_set_style_radius(textarea, kButtonRadius, 0);
+    lv_obj_set_style_border_width(textarea, 1, 0);
+    lv_obj_set_style_border_color(textarea, SurfaceBorderColor(), 0);
+    lv_obj_set_style_border_opa(textarea, LV_OPA_60, 0);
+    lv_obj_set_style_border_width(textarea, 2, LV_STATE_FOCUSED);
+    lv_obj_set_style_border_color(textarea, AccentColor(), LV_STATE_FOCUSED);
+    lv_obj_set_style_pad_all(textarea, 18, 0);
+    lv_obj_set_style_text_color(textarea, ThemeTextColor(), 0);
+    lv_obj_set_style_text_opa(textarea, LV_OPA_50, LV_PART_TEXTAREA_PLACEHOLDER);
+}
+
+lv_obj_t* SettingsUi::MakeTextArea(lv_obj_t* parent, const char* placeholder, int max_length) {
+    lv_obj_t* textarea = lv_textarea_create(parent);
+    lv_obj_set_width(textarea, LV_PCT(100));
+    lv_obj_set_height(textarea, kButtonHeight);
+    lv_textarea_set_one_line(textarea, true);
+    lv_textarea_set_max_length(textarea, max_length);
+    lv_textarea_set_placeholder_text(textarea, placeholder);
+    StyleTextArea(textarea);
+    return textarea;
+}
+
 // ---------------------------------------------------------------------------
 // Lifecycle
 // ---------------------------------------------------------------------------
 
 void SettingsUi::Open(SettingsPage page) {
-    if (root_ != nullptr) {
+    if (rebooting_.load() || is_open_.load() || root_ != nullptr) {
         return;
     }
+    is_open_.store(true);
+    closing_.store(false);
+    operation_active_ = false;
+    scan_in_progress_.store(false);
+    connect_generation_++;
+    scan_generation_++;
+    {
+        std::lock_guard<std::mutex> lock(async_mutex_);
+        pending_actions_.clear();
+        async_scheduled_ = false;
+    }
     pending_face_mode_ = -1;
+    device_info_expanded_ = false;
     ESP_LOGI(TAG, "Opening settings overlay on page %d", static_cast<int>(page));
 
     lv_obj_t* screen = lv_screen_active();
@@ -460,10 +971,12 @@ void SettingsUi::Open(SettingsPage page) {
     root_ = lv_obj_create(screen);
     lv_obj_remove_style_all(root_);
     lv_obj_set_size(root_, LV_PCT(100), LV_PCT(100));
-    lv_obj_set_style_bg_color(root_, lv_obj_get_style_bg_color(screen, LV_PART_MAIN), 0);
+    lv_obj_set_style_bg_color(root_, ScreenBackground(), 0);
     lv_obj_set_style_bg_opa(root_, LV_OPA_COVER, 0);
+    lv_obj_set_style_text_color(root_, ThemeTextColor(), 0);
     lv_obj_add_flag(root_, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_scrollbar_mode(root_, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_add_event_cb(root_, OnSwipeUpGesture, LV_EVENT_ALL, this);
     lv_obj_move_foreground(root_);
 
     wifi_state_ = WifiSettingsState::Idle;
@@ -482,25 +995,177 @@ void SettingsUi::Open(SettingsPage page) {
             ShowWifiPage();
             break;
     }
+
+    // Bottom swipe handle bar indicator to guide user that the overlay can be dismissed upward
+    lv_obj_t* bottom_area = lv_obj_create(root_);
+    lv_obj_remove_style_all(bottom_area);
+    lv_obj_set_size(bottom_area, LV_PCT(100), kBottomBarHeight);
+    lv_obj_align(bottom_area, LV_ALIGN_BOTTOM_MID, 0, 0);
+    lv_obj_set_flex_flow(bottom_area, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(bottom_area, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_add_flag(bottom_area, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(bottom_area, OnSwipeUpGesture, LV_EVENT_ALL, this);
+
+    lv_obj_t* handle_pill = lv_obj_create(bottom_area);
+    lv_obj_remove_style_all(handle_pill);
+    lv_obj_set_size(handle_pill, 100, 6);
+    lv_obj_set_style_bg_color(handle_pill, ThemeTextColor(), 0);
+    lv_obj_set_style_bg_opa(handle_pill, LV_OPA_50, 0);
+    lv_obj_set_style_radius(handle_pill, 3, 0);
+    lv_obj_remove_flag(handle_pill, LV_OBJ_FLAG_CLICKABLE);
+
+    AnimateOpen();
 }
 
-void SettingsUi::Close() {
+void SettingsUi::AnimateOpen() {
     if (root_ == nullptr) {
         return;
     }
+    lv_obj_update_layout(root_);
+    int height = lv_obj_get_height(root_);
+    if (height <= 0) {
+        height = LV_VER_RES;
+    }
+    lv_anim_delete(root_, nullptr);
+    lv_obj_set_y(root_, -height);
+
+    lv_anim_t anim;
+    lv_anim_init(&anim);
+    lv_anim_set_var(&anim, root_);
+    lv_anim_set_duration(&anim, kPanelInMs);
+    lv_anim_set_path_cb(&anim, lv_anim_path_ease_out);
+    lv_anim_set_values(&anim, -height, 0);
+    lv_anim_set_exec_cb(&anim, AnimRootY);
+    lv_anim_start(&anim);
+}
+
+void SettingsUi::Close() {
+    if (rebooting_.load() || !is_open_.load() || closing_.load() || root_ == nullptr) {
+        return;
+    }
     ESP_LOGI(TAG, "Closing settings overlay");
+    lv_async_call_cancel(AsyncThunk, this);
+    operation_active_ = false;
+    connect_generation_++;
     scan_generation_++;
-    pending_actions_.clear();
+    scan_in_progress_.store(false);
+    {
+        std::lock_guard<std::mutex> lock(async_mutex_);
+        pending_actions_.clear();
+        async_scheduled_ = false;
+    }
+    closing_.store(true);
+    AnimateClose();
+}
+
+void SettingsUi::AnimateClose() {
+    if (root_ == nullptr) {
+        return;
+    }
+    lv_anim_delete(root_, nullptr);
+    int height = lv_obj_get_height(root_);
+    if (height <= 0) {
+        height = LV_VER_RES;
+    }
+    lv_anim_t anim;
+    lv_anim_init(&anim);
+    lv_anim_set_var(&anim, root_);
+    lv_anim_set_duration(&anim, kPanelOutMs);
+    lv_anim_set_path_cb(&anim, lv_anim_path_ease_in);
+    lv_anim_set_values(&anim, lv_obj_get_y(root_), -height);
+    lv_anim_set_exec_cb(&anim, AnimRootY);
+    lv_anim_set_completed_cb(&anim, [](lv_anim_t* a) {
+        auto* self = static_cast<SettingsUi*>(a->user_data);
+        if (self != nullptr) {
+            self->FinishClose();
+        }
+    });
+    lv_anim_set_user_data(&anim, this);
+    lv_anim_start(&anim);
+}
+
+void SettingsUi::OnSwipeUpGesture(lv_event_t* event) {
+    auto* self = static_cast<SettingsUi*>(lv_event_get_user_data(event));
+    if (self == nullptr || self->closing_.load() || self->operation_active_ || self->rebooting_.load()) {
+        return;
+    }
+    lv_event_code_t code = lv_event_get_code(event);
+    lv_indev_t* indev = lv_indev_active();
+
+    if (code == LV_EVENT_GESTURE) {
+        if (indev != nullptr && lv_indev_get_gesture_dir(indev) == LV_DIR_TOP) {
+            self->swipe_tracking_ = false;
+            lv_indev_wait_release(indev);
+            self->Close();
+        }
+        return;
+    }
+    if (code == LV_EVENT_PRESSED) {
+        if (indev != nullptr) {
+            lv_indev_get_point(indev, &self->swipe_start_);
+            self->swipe_tracking_ = true;
+        }
+        return;
+    }
+    if (code == LV_EVENT_PRESSING) {
+        if (!self->swipe_tracking_ || indev == nullptr) {
+            return;
+        }
+        lv_point_t p = {};
+        lv_indev_get_point(indev, &p);
+        int dy = p.y - self->swipe_start_.y;
+        // Dragging upwards by 60px closes the overlay smoothly
+        if (dy <= -60) {
+            self->swipe_tracking_ = false;
+            lv_indev_wait_release(indev);
+            self->Close();
+        }
+        return;
+    }
+    if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
+        self->swipe_tracking_ = false;
+    }
+}
+
+void SettingsUi::FinishClose() {
+    if (root_ == nullptr) {
+        is_open_.store(false);
+        closing_.store(false);
+        operation_active_ = false;
+        scan_in_progress_.store(false);
+        return;
+    }
+    lv_anim_delete(root_, nullptr);
     lv_obj_delete(root_);
     root_ = nullptr;
     header_ = nullptr;
     body_ = nullptr;
     textarea_ = nullptr;
+    ota_status_label_ = nullptr;
+    ota_status_text_.clear();
+    static_status_label_ = nullptr;
+    static_status_text_.clear();
+    for (auto*& ta : static_ta_) {
+        ta = nullptr;
+    }
     keyboard_ = nullptr;
     volume_slider_ = nullptr;
     volume_value_ = nullptr;
+    volume_icon_ = nullptr;
     icon_labels_.clear();
     event_ctx_.clear();
+    retired_pages_.clear();
+    is_open_.store(false);
+    closing_.store(false);
+    operation_active_ = false;
+    scan_in_progress_.store(false);
+    connect_generation_++;
+    scan_generation_++;
+    {
+        std::lock_guard<std::mutex> lock(async_mutex_);
+        pending_actions_.clear();
+        async_scheduled_ = false;
+    }
     if (close_cb_) {
         close_cb_();
     }
@@ -513,13 +1178,21 @@ void SettingsUi::Close() {
 void SettingsUi::ShowWifiPage() {
     page_ = SettingsPage::Wifi;
     wifi_state_ = WifiSettingsState::Scanning;
+    scan_error_.clear();
     lv_obj_t* body = BuildPage("Wi-Fi 网络", Action::Close, true);
 
     lv_obj_t* card = MakeCard(body);
-    MakeIconLabel(card, MATERIAL_SYMBOLS_WIFI, true);
+    MakeIconBadge(card, MATERIAL_SYMBOLS_WIFI, true);
     lv_obj_t* label = lv_label_create(card);
     lv_label_set_text(label, "正在扫描附近的网络 ...");
     lv_obj_set_flex_grow(label, 1);
+    lv_obj_set_style_text_opa(label, LV_OPA_70, 0);
+
+    lv_obj_t* spinner = lv_spinner_create(card);
+    lv_obj_set_size(spinner, 34, 34);
+    lv_obj_set_style_arc_width(spinner, 4, LV_PART_MAIN);
+    lv_obj_set_style_arc_width(spinner, 4, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_color(spinner, AccentColor(), LV_PART_INDICATOR);
 
     StartWifiScan();
 }
@@ -529,11 +1202,16 @@ void SettingsUi::ShowWifiList() {
     lv_obj_t* body = BuildPage("Wi-Fi 网络", Action::Close, true);
 
     lv_obj_t* area = MakeScrollArea(body);
+    MakeSectionLabel(area, "附近的网络");
     if (scan_results_.empty()) {
         lv_obj_t* card = MakeCard(area);
-        MakeIconLabel(card, MATERIAL_SYMBOLS_WIFI_OFF, true);
+        MakeIconBadge(card, MATERIAL_SYMBOLS_WIFI_OFF, true);
         lv_obj_t* label = lv_label_create(card);
-        lv_label_set_text(label, "没有扫描到网络，点击右上角重试");
+        if (!scan_error_.empty()) {
+            lv_label_set_text_fmt(label, "扫描未完成 (%s)，点击右上角重试", scan_error_.c_str());
+        } else {
+            lv_label_set_text(label, "没有扫描到网络，点击右上角重试");
+        }
         lv_obj_set_flex_grow(label, 1);
         lv_label_set_long_mode(label, LV_LABEL_LONG_DOT);
     } else {
@@ -550,124 +1228,130 @@ void SettingsUi::ShowWifiList() {
 
     lv_obj_t* row = lv_obj_create(body);
     lv_obj_remove_style_all(row);
+    lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_size(row, LV_PCT(100), kButtonHeight);
     lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
-    lv_obj_set_style_pad_column(row, 12, 0);
+    lv_obj_set_style_pad_column(row, 10, 0);
     lv_obj_set_scrollbar_mode(row, LV_SCROLLBAR_MODE_OFF);
 
     lv_obj_t* manual = MakeTextButton(row, MATERIAL_SYMBOLS_EDIT_SQUARE, "手动输入",
                                       Action::WifiManualSsid, 0, false);
-    lv_obj_set_width(manual, LV_PCT(31));
     lv_obj_t* saved =
         MakeTextButton(row, MATERIAL_SYMBOLS_KEY, "已保存", Action::WifiSavedList, 0, false);
-    lv_obj_set_width(saved, LV_PCT(31));
     lv_obj_t* static_ip = MakeTextButton(row, MATERIAL_SYMBOLS_EDIT_SQUARE, "静态 IP",
                                          Action::WifiStaticIp, 0, false);
-    lv_obj_set_width(static_ip, LV_PCT(31));
+    lv_obj_t* ota_url =
+        MakeTextButton(row, MATERIAL_SYMBOLS_LINK, "OTA 地址", Action::WifiOtaUrl, 0, false);
+
+    lv_obj_t* buttons[] = {manual, saved, static_ip, ota_url};
+    for (auto* btn : buttons) {
+        lv_obj_set_flex_grow(btn, 1);
+        lv_obj_set_style_pad_column(btn, 8, 0);
+    }
 }
 
 void SettingsUi::StartWifiScan() {
+    if (!scan_cb_) {
+        ESP_LOGE(TAG, "Scan callback not set");
+        scan_error_ = "扫描服务未配置";
+        ShowWifiList();
+        return;
+    }
     scan_generation_++;
-    auto* args = new ScanTaskArgs{this, scan_generation_};
-    ESP_LOGI(TAG, "Scanning (generation %u)", (unsigned)args->generation);
+    uint32_t gen = scan_generation_.load();
+    scan_in_progress_.store(true);
+
+    auto* args = new ScanTaskArgs{this, gen, scan_cb_, scan_lifetime_};
+    ESP_LOGI(TAG, "Scanning (generation %u)", (unsigned)gen);
 
     BaseType_t ok = xTaskCreate(
         [](void* arg) {
             std::unique_ptr<ScanTaskArgs> args(static_cast<ScanTaskArgs*>(arg));
-            std::vector<WifiScanItem> results;
+            auto lifetime = args->lifetime;
+            uint32_t generation = args->generation;
+            SettingsUi* ui = args->ui;
 
-            wifi_scan_config_t scan_config = {};
-            scan_config.show_hidden = false;
-            scan_config.scan_type = WIFI_SCAN_TYPE_ACTIVE;
-            scan_config.scan_time.active.min = 100;
-            scan_config.scan_time.active.max = 300;
+            bool alive = false;
+            if (lifetime != nullptr) {
+                std::lock_guard<std::mutex> lock(lifetime->mu);
+                alive = lifetime->alive;
+            }
+            if (!alive) {
+                vTaskDelete(nullptr);
+                return;
+            }
 
-            esp_err_t err = esp_wifi_scan_start(&scan_config, true);
-            if (err == ESP_OK) {
-                uint16_t ap_count = 0;
-                err = esp_wifi_scan_get_ap_num(&ap_count);
-                if (err == ESP_OK && ap_count > 0) {
-                    uint16_t wanted = std::min<uint16_t>(ap_count, kMaxScanResults);
-                    auto* records = new wifi_ap_record_t[wanted];
-                    err = esp_wifi_scan_get_ap_records(&wanted, records);
-                    if (err == ESP_OK) {
-                        for (uint16_t i = 0; i < wanted; i++) {
-                            WifiScanItem item;
-                            item.ssid = std::string(reinterpret_cast<char*>(records[i].ssid));
-                            item.rssi = records[i].rssi;
-                            item.encrypted = records[i].authmode != WIFI_AUTH_OPEN;
-                            if (!item.ssid.empty()) {
-                                results.push_back(item);
-                            }
-                        }
-                    }
-                    delete[] records;
+            std::vector<WifiNetworkInfo> networks;
+            std::string error;
+            bool success = false;
+            if (args->scan_cb) {
+                success = args->scan_cb(generation, networks, error);
+            } else {
+                error = "Scan callback unset";
+            }
+
+            if (lifetime != nullptr) {
+                std::lock_guard<std::mutex> lock(lifetime->mu);
+                if (lifetime->alive && ui != nullptr) {
+                    ui->OnScanComplete(std::move(networks), success, error, generation);
                 }
             }
-            if (err != ESP_OK) {
-                ESP_LOGE(TAG, "Scan failed: %s", esp_err_to_name(err));
-            } else {
-                ESP_LOGI(TAG, "Found %d networks", (int)results.size());
-            }
-            args->ui->OnScanComplete(std::move(results), err, args->generation);
             vTaskDelete(nullptr);
         },
-        "d1001_scan", 4096, args, 3, nullptr);
+        "d1001_scan", 8192, args, 3, nullptr);
 
     if (ok != pdPASS) {
         delete args;
+        scan_in_progress_.store(false);
         ESP_LOGE(TAG, "Failed to create the scan task");
+        scan_error_ = "无法创建扫描任务";
+        ShowWifiList();
     }
+}
+
+void SettingsUi::OnScanComplete(std::vector<WifiScanItem> results, bool success,
+                                const std::string& error, uint32_t generation) {
+    {
+        std::lock_guard<std::mutex> lock(async_mutex_);
+        pending_scan_result_ = PendingScanResult{
+            .generation = generation,
+            .success = success,
+            .results = std::move(results),
+            .error = error
+        };
+        pending_actions_.push_back({Action::WifiScanComplete, 0});
+    }
+    lv_async_call(AsyncThunk, this);
 }
 
 void SettingsUi::OnScanComplete(std::vector<WifiScanItem> results, esp_err_t error,
                                 uint32_t generation) {
-    DisplayLockGuard lock(display_);
-    if (root_ == nullptr || generation != scan_generation_ ||
-        wifi_state_ != WifiSettingsState::Scanning) {
-        return;
-    }
-    scan_results_ = std::move(results);
-    if (error != ESP_OK) {
-        ShowResult(false, esp_err_to_name(error));
-        return;
-    }
-    ShowWifiList();
+    bool success = (error == ESP_OK);
+    std::string err_str = (error != ESP_OK) ? esp_err_to_name(error) : "";
+    OnScanComplete(std::move(results), success, err_str, generation);
 }
 
 void SettingsUi::ShowManualSsid() {
     wifi_state_ = WifiSettingsState::InputSsid;
     lv_obj_t* body = BuildPage("手动输入 SSID", Action::WifiRescan, false);
 
-    textarea_ = lv_textarea_create(body);
-    lv_obj_set_width(textarea_, LV_PCT(100));
-    lv_obj_set_height(textarea_, kButtonHeight);
-    lv_obj_set_style_radius(textarea_, 12, 0);
-    lv_textarea_set_one_line(textarea_, true);
-    lv_textarea_set_max_length(textarea_, 32);
-    lv_textarea_set_placeholder_text(textarea_, "network name");
+    textarea_ = MakeTextArea(body, "network name", 32);
 
-    MakeTextButton(body, MATERIAL_SYMBOLS_ARROW_FORWARD, "下一步", Action::WifiManualNext, 0,
-                   true);
+    MakeTextButton(body, MATERIAL_SYMBOLS_ARROW_FORWARD, "下一步", Action::WifiManualNext, 0, true);
 
     keyboard_ = MakeKeyboard(body, textarea_, Action::WifiManualNext);
 }
 
-void SettingsUi::ShowPasswordInput(const std::string& ssid, bool encrypted) {
+void SettingsUi::ShowPasswordInput(const std::string& ssid, bool encrypted, uint8_t channel) {
     wifi_state_ = WifiSettingsState::InputPassword;
     pending_ssid_ = ssid;
     pending_encrypted_ = encrypted;
+    pending_channel_ = channel;
 
     lv_obj_t* body = BuildPage(ssid.c_str(), Action::WifiPasswordCancel, false);
 
-    textarea_ = lv_textarea_create(body);
-    lv_obj_set_width(textarea_, LV_PCT(100));
-    lv_obj_set_height(textarea_, kButtonHeight);
-    lv_obj_set_style_radius(textarea_, 12, 0);
-    lv_textarea_set_one_line(textarea_, true);
+    textarea_ = MakeTextArea(body, encrypted ? "password" : "(open network)", 64);
     lv_textarea_set_password_mode(textarea_, true);
-    lv_textarea_set_max_length(textarea_, 64);
-    lv_textarea_set_placeholder_text(textarea_, encrypted ? "password" : "(open network)");
 
     lv_obj_t* row = lv_obj_create(body);
     lv_obj_remove_style_all(row);
@@ -698,7 +1382,7 @@ void SettingsUi::ShowSavedList() {
 
     if (saved_ssids_.empty()) {
         lv_obj_t* card = MakeCard(area);
-        MakeIconLabel(card, MATERIAL_SYMBOLS_INFO, true);
+        MakeIconBadge(card, MATERIAL_SYMBOLS_INFO, true);
         lv_obj_t* label = lv_label_create(card);
         lv_label_set_text(label, "还没有保存任何网络");
         lv_obj_set_flex_grow(label, 1);
@@ -707,7 +1391,7 @@ void SettingsUi::ShowSavedList() {
 
     for (size_t i = 0; i < saved_ssids_.size(); i++) {
         lv_obj_t* card = MakeCard(area);
-        MakeIconLabel(card, MATERIAL_SYMBOLS_KEY, true);
+        MakeIconBadge(card, MATERIAL_SYMBOLS_KEY, true);
 
         lv_obj_t* name = lv_label_create(card);
         lv_label_set_text(name, saved_ssids_[i].c_str());
@@ -716,19 +1400,24 @@ void SettingsUi::ShowSavedList() {
 
         lv_obj_t* connect = lv_button_create(card);
         lv_obj_set_size(connect, kIconButtonSize, kIconButtonSize);
-        lv_obj_set_style_radius(connect, 12, 0);
+        lv_obj_set_style_radius(connect, kButtonRadius, 0);
         lv_obj_set_style_shadow_width(connect, 0, 0);
-        lv_obj_set_style_bg_color(connect, lv_color_hex(kAccentColor), 0);
-        lv_obj_set_style_text_color(connect, lv_color_hex(0xFFFFFF), 0);
+        lv_obj_set_style_bg_color(connect, AccentColor(), 0);
+        lv_obj_set_style_bg_color(connect, lv_color_darken(AccentColor(), 24), LV_STATE_PRESSED);
+        lv_obj_set_style_text_color(connect, lv_color_hex(kSenseCraftInk), 0);
+        ApplyPressMotion(connect);
         lv_obj_center(MakeIconLabel(connect, MATERIAL_SYMBOLS_LINK, false));
         Bind(connect, Action::WifiConnectSaved, (int)i);
 
         lv_obj_t* remove = lv_button_create(card);
         lv_obj_set_size(remove, kIconButtonSize, kIconButtonSize);
-        lv_obj_set_style_radius(remove, 12, 0);
+        lv_obj_set_style_radius(remove, kButtonRadius, 0);
         lv_obj_set_style_shadow_width(remove, 0, 0);
         lv_obj_set_style_bg_color(remove, lv_color_hex(kDangerColor), 0);
-        lv_obj_set_style_text_color(remove, lv_color_hex(0xFFFFFF), 0);
+        lv_obj_set_style_bg_color(remove, lv_color_darken(lv_color_hex(kDangerColor), 24),
+                                  LV_STATE_PRESSED);
+        lv_obj_set_style_text_color(remove, lv_color_white(), 0);
+        ApplyPressMotion(remove);
         lv_obj_center(MakeIconLabel(remove, MATERIAL_SYMBOLS_DELETE, false));
         Bind(remove, Action::WifiDeleteSaved, (int)i);
     }
@@ -749,7 +1438,7 @@ void SettingsUi::ShowConnecting(const std::string& ssid) {
 
     lv_obj_t* spinner = lv_spinner_create(box);
     lv_obj_set_size(spinner, 96, 96);
-    lv_obj_set_style_arc_color(spinner, lv_color_hex(kAccentColor), LV_PART_INDICATOR);
+    lv_obj_set_style_arc_color(spinner, AccentColor(), LV_PART_INDICATOR);
 
     lv_obj_t* label = lv_label_create(box);
     lv_label_set_text_fmt(label, "正在连接 %s", ssid.c_str());
@@ -788,14 +1477,38 @@ void SettingsUi::ShowResult(bool success, const char* message) {
     MakeTextButton(body, MATERIAL_SYMBOLS_CLOSE, "关闭设置", Action::Close, 0, false);
 }
 
-void SettingsUi::OnConnectResult(bool success, const std::string& message) {
-    DisplayLockGuard lock(display_);
-    operation_active_ = false;
-    if (root_ == nullptr || wifi_state_ != WifiSettingsState::Connecting) {
-        return;
+void SettingsUi::OnConnectResult(bool success, const std::string& message, uint32_t generation,
+                                bool reboot_required) {
+    {
+        std::lock_guard<std::mutex> lock(async_mutex_);
+        pending_connect_result_ = PendingConnectResult{
+            .generation = generation,
+            .success = success,
+            .message = message,
+            .reboot_required = reboot_required
+        };
+        pending_actions_.push_back({Action::WifiConnectComplete, 0});
     }
-    ESP_LOGI(TAG, "%s: %s", success ? "Success" : "Failed", message.c_str());
-    ShowResult(success, message.c_str());
+    {
+        DisplayLockGuard disp_lock(display_);
+        lv_async_call(AsyncThunk, this);
+    }
+}
+
+void SettingsUi::OnConnectResult(bool success, const std::string& ssid, const std::string& ip,
+                                const std::string& error, uint32_t generation,
+                                bool reboot_required) {
+    std::string message;
+    if (success) {
+        if (reboot_required) {
+            message = "已连接到 " + ssid + "，正在重启 ...";
+        } else {
+            message = "已连接到 " + ssid + "\nIP: " + ip;
+        }
+    } else {
+        message = error.empty() ? ("无法连接到 " + ssid + "，请检查密码后重试") : error;
+    }
+    OnConnectResult(success, message, generation, reboot_required);
 }
 
 // ---------------------------------------------------------------------------
@@ -830,7 +1543,9 @@ bool SettingsUi::SaveRotation(int degrees) {
 }
 
 void SettingsUi::ShowStaticIpPage() {
-    lv_obj_t* body = BuildPage("静态 IP", Action::WifiRescan, false);
+    wifi_state_ = WifiSettingsState::Idle;
+    lv_obj_t* body = BuildPage("静态 IP", Action::WifiResultBack, false);
+    lv_obj_t* form = MakeScrollArea(body);
 
     Settings settings("wifi", false);
     bool enabled = settings.GetInt("static_en", 0) != 0;
@@ -838,17 +1553,18 @@ void SettingsUi::ShowStaticIpPage() {
     const char* hints[4] = {"IP 地址 (192.168.1.50)", "网关", "子网掩码 (255.255.255.0)",
                             "DNS (可空, 默认网关)"};
 
-    lv_obj_t* state = lv_label_create(body);
-    lv_label_set_text(state, enabled ? "当前: 静态 IP" : "当前: DHCP 自动获取");
+    MakeSectionLabel(form, "网络参数");
+    static_status_text_ = enabled ? "当前: 静态 IP" : "当前: DHCP 自动获取";
+    static_status_label_ = lv_label_create(form);
+    lv_label_set_text(static_status_label_, static_status_text_.c_str());
+    lv_obj_set_width(static_status_label_, LV_PCT(100));
+    lv_label_set_long_mode(static_status_label_, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_color(static_status_label_, ThemeTextColor(), 0);
+    lv_obj_set_style_text_opa(static_status_label_, LV_OPA_60, 0);
+    lv_obj_set_style_pad_left(static_status_label_, 4, 0);
 
     for (int i = 0; i < 4; i++) {
-        lv_obj_t* ta = lv_textarea_create(body);
-        lv_obj_set_width(ta, LV_PCT(100));
-        lv_obj_set_height(ta, kButtonHeight);
-        lv_obj_set_style_radius(ta, 12, 0);
-        lv_textarea_set_one_line(ta, true);
-        lv_textarea_set_max_length(ta, 15);
-        lv_textarea_set_placeholder_text(ta, hints[i]);
+        lv_obj_t* ta = MakeTextArea(form, hints[i], 15);
         std::string value = settings.GetString(keys[i], "");
         if (!value.empty()) {
             lv_textarea_set_text(ta, value.c_str());
@@ -865,11 +1581,23 @@ void SettingsUi::ShowStaticIpPage() {
                 }
             },
             LV_EVENT_CLICKED, this);
+        lv_obj_add_event_cb(
+            ta,
+            [](lv_event_t* event) {
+                auto* self = static_cast<SettingsUi*>(lv_event_get_user_data(event));
+                if (self != nullptr && self->static_status_label_ != nullptr) {
+                    lv_label_set_text(self->static_status_label_, self->static_status_text_.c_str());
+                    lv_obj_set_style_text_color(self->static_status_label_, self->ThemeTextColor(), 0);
+                    lv_obj_set_style_text_opa(self->static_status_label_, LV_OPA_60, 0);
+                }
+            },
+            LV_EVENT_VALUE_CHANGED, this);
         static_ta_[i] = ta;
     }
 
-    lv_obj_t* row = lv_obj_create(body);
+    lv_obj_t* row = lv_obj_create(form);
     lv_obj_remove_style_all(row);
+    lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_size(row, LV_PCT(100), kButtonHeight);
     lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
     lv_obj_set_style_pad_column(row, 12, 0);
@@ -881,55 +1609,193 @@ void SettingsUi::ShowStaticIpPage() {
                                     Action::WifiStaticSave, 0, true);
     lv_obj_set_width(save, LV_PCT(58));
 
-    keyboard_ = MakeKeyboard(body, static_ta_[0], Action::WifiStaticSave);
+    keyboard_ = MakeKeyboard(body, static_ta_[0], Action::WifiStaticSave, false);
+}
+
+void SettingsUi::ShowOtaUrlPage() {
+    wifi_state_ = WifiSettingsState::Idle;
+    lv_obj_t* body = BuildPage("OTA 地址", Action::WifiResultBack, false);
+    lv_obj_t* form = MakeScrollArea(body);
+
+    std::string current_url = Settings("wifi", false).GetString("ota_url", "");
+    MakeSectionLabel(form, "服务地址");
+
+    ota_status_text_ = current_url.empty()
+        ? "当前: 官方默认服务（填入自建地址可接入本地服务）"
+        : "当前: 自定义服务地址";
+    ota_status_label_ = lv_label_create(form);
+    lv_label_set_text(ota_status_label_, ota_status_text_.c_str());
+    lv_obj_set_width(ota_status_label_, LV_PCT(100));
+    lv_label_set_long_mode(ota_status_label_, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_color(ota_status_label_, ThemeTextColor(), 0);
+    lv_obj_set_style_text_opa(ota_status_label_, LV_OPA_60, 0);
+    lv_obj_set_style_pad_left(ota_status_label_, 4, 0);
+
+    textarea_ = MakeTextArea(form, "http://192.168.x.x:18002/xiaozhi/ota/",
+                             static_cast<int>(wifi_config::kMaxOtaUrlLength));
+    if (!current_url.empty()) {
+        lv_textarea_set_text(textarea_, current_url.c_str());
+    }
+    lv_obj_add_event_cb(
+        textarea_,
+        [](lv_event_t* e) {
+            auto* self = static_cast<SettingsUi*>(lv_event_get_user_data(e));
+            if (self != nullptr && self->ota_status_label_ != nullptr) {
+                lv_label_set_text(self->ota_status_label_, self->ota_status_text_.c_str());
+                lv_obj_set_style_text_color(self->ota_status_label_, self->ThemeTextColor(), 0);
+                lv_obj_set_style_text_opa(self->ota_status_label_, LV_OPA_60, 0);
+            }
+        },
+        LV_EVENT_VALUE_CHANGED, this);
+
+    lv_obj_t* row = lv_obj_create(form);
+    lv_obj_remove_style_all(row);
+    lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_size(row, LV_PCT(100), kButtonHeight);
+    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_style_pad_column(row, 12, 0);
+    lv_obj_set_scrollbar_mode(row, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_t* reset = MakeTextButton(row, MATERIAL_SYMBOLS_REFRESH, "恢复默认",
+                                     Action::WifiOtaReset, 0, false);
+    lv_obj_set_width(reset, LV_PCT(38));
+    lv_obj_t* save = MakeTextButton(row, MATERIAL_SYMBOLS_CHECK, "保存并重启",
+                                    Action::WifiOtaSave, 0, true);
+    lv_obj_set_width(save, LV_PCT(58));
+
+    keyboard_ = MakeKeyboard(body, textarea_, Action::WifiOtaSave, false);
 }
 
 void SettingsUi::ShowFacePage() {
     page_ = SettingsPage::Face;
     int mode = 0;
     std::string endpoint;
+    bool model_available = true;
     if (face_get_) {
-        face_get_(mode, endpoint);
+        face_get_(mode, endpoint, model_available);
     }
-    // Only seed the selection from the saved config on first entry; a tile
-    // tap rebuilds the page and must keep the user's pick.
-    if (pending_face_mode_ < 0) {
+    // If local model is missing in flash, force mode to Off (0).
+    if (!model_available) {
+        pending_face_mode_ = 0;
+    } else if (pending_face_mode_ < 0) {
         pending_face_mode_ = mode;
     }
 
     lv_obj_t* body = BuildPage("人脸识别", Action::Close, false);
+    lv_obj_t* content = MakeScrollArea(body);
+    MakeSectionLabel(content, "视觉模式");
 
-    static const char* kModeNames[3] = {"关闭", "检测唤醒", "识别唤醒"};
-    static const char* kModeHints[3] = {"不采集", "本地检测到人脸即唤醒", "认识的人才唤醒"};
-    lv_obj_t* grid = lv_obj_create(body);
+    if (!model_available) {
+        lv_obj_t* warn_card = lv_obj_create(content);
+        lv_obj_remove_style_all(warn_card);
+        lv_obj_set_width(warn_card, LV_PCT(100));
+        lv_obj_set_height(warn_card, LV_SIZE_CONTENT);
+        lv_obj_set_style_radius(warn_card, kCardRadius, 0);
+        lv_obj_set_style_bg_color(warn_card, CardColor(), 0);
+        lv_obj_set_style_bg_opa(warn_card, LV_OPA_90, 0);
+        lv_obj_set_style_border_width(warn_card, 1, 0);
+        lv_obj_set_style_border_color(warn_card, lv_color_hex(0xE6A23C), 0);
+        lv_obj_set_style_pad_all(warn_card, 12, 0);
+        lv_obj_set_flex_flow(warn_card, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(warn_card, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
+                              LV_FLEX_ALIGN_CENTER);
+        lv_obj_set_style_pad_column(warn_card, 10, 0);
+
+        lv_obj_t* warn_icon = MakeIconLabel(warn_card, MATERIAL_SYMBOLS_WARNING, false);
+        lv_obj_set_style_text_color(warn_icon, lv_color_hex(0xE6A23C), 0);
+
+        lv_obj_t* warn_text = lv_label_create(warn_card);
+        lv_label_set_text(warn_text, "未检测到人脸模型固件，感知与哨兵模式已自动停用");
+        lv_obj_set_style_text_color(warn_text, ThemeTextColor(), 0);
+        lv_obj_set_style_text_opa(warn_text, LV_OPA_80, 0);
+        lv_obj_set_flex_grow(warn_text, 1);
+    }
+
+    static const char* kModeNames[4] = {"不感知", "人形感知", "智能问候", "哨兵模式"};
+    static const char* kModeHints[4] = {"关闭视觉，不唤醒", "有人即唤醒，不认人脸",
+                                        "熟人叫名字，主动问候", "熟人免打扰，陌生人警戒"};
+    static const char* kModeIcons[4] = {
+        MATERIAL_SYMBOLS_CANCEL,
+        MATERIAL_SYMBOLS_PERSON,
+        MATERIAL_SYMBOLS_ROBOT_2,
+        MATERIAL_SYMBOLS_NOTIFICATIONS,
+    };
+
+    lv_obj_t* grid = lv_obj_create(content);
     lv_obj_remove_style_all(grid);
     lv_obj_set_width(grid, LV_PCT(100));
     lv_obj_set_height(grid, LV_SIZE_CONTENT);
-    lv_obj_set_flex_flow(grid, LV_FLEX_FLOW_ROW);
-    lv_obj_set_style_pad_column(grid, kGap, 0);
+    lv_obj_set_flex_flow(grid, LV_FLEX_FLOW_ROW_WRAP);
+    lv_obj_set_style_pad_row(grid, 12, 0);
+    lv_obj_set_style_pad_column(grid, 12, 0);
     lv_obj_set_scrollbar_mode(grid, LV_SCROLLBAR_MODE_OFF);
-    for (int i = 0; i < 3; i++) {
-        bool selected = i == pending_face_mode_;
+
+    for (int i = 0; i < 4; i++) {
+        bool disabled = (!model_available && i > 0);
+        bool selected = (i == pending_face_mode_);
         lv_obj_t* tile = lv_button_create(grid);
-        lv_obj_set_size(tile, LV_PCT(31), 132);
+        lv_obj_set_size(tile, LV_PCT(48), 116);
         lv_obj_set_style_radius(tile, kCardRadius, 0);
         lv_obj_set_style_shadow_width(tile, 0, 0);
-        lv_obj_set_style_bg_color(tile, selected ? lv_color_hex(kAccentColor) : CardColor(), 0);
-        if (selected) {
-            lv_obj_set_style_text_color(tile, lv_color_hex(0xFFFFFF), 0);
+        lv_obj_set_style_bg_color(tile, selected ? AccentWashStrongColor() : CardColor(), 0);
+        lv_obj_set_style_bg_opa(tile, disabled ? LV_OPA_40 : LV_OPA_90, 0);
+        lv_obj_set_style_border_width(tile, selected ? 2 : 1, 0);
+        lv_obj_set_style_border_color(tile, selected ? AccentColor() : SurfaceBorderColor(), 0);
+        lv_obj_set_style_border_opa(tile, disabled ? LV_OPA_30 : (selected ? LV_OPA_COVER : LV_OPA_60), 0);
+        if (!disabled) {
+            ApplyPressFeedback(tile, selected ? AccentWashStrongColor() : CardColor());
         }
         lv_obj_set_flex_flow(tile, LV_FLEX_FLOW_COLUMN);
-        lv_obj_set_flex_align(tile, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER,
+        lv_obj_set_flex_align(tile, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+        lv_obj_set_style_pad_all(tile, 18, 0);
+        lv_obj_set_style_pad_row(tile, 8, 0);
+
+        lv_obj_t* hrow = lv_obj_create(tile);
+        lv_obj_remove_style_all(hrow);
+        lv_obj_set_size(hrow, LV_PCT(100), LV_SIZE_CONTENT);
+        lv_obj_set_flex_flow(hrow, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(hrow, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
                               LV_FLEX_ALIGN_CENTER);
-        lv_obj_set_style_pad_row(tile, 6, 0);
-        lv_obj_t* name = lv_label_create(tile);
+        lv_obj_set_style_pad_column(hrow, 8, 0);
+        lv_obj_remove_flag(hrow, LV_OBJ_FLAG_CLICKABLE);
+
+        lv_obj_t* mode_icon = MakeIconLabel(hrow, kModeIcons[i], false);
+        lv_obj_set_style_text_color(mode_icon, selected ? AccentInkColor() : ThemeTextColor(), 0);
+        if (disabled) {
+            lv_obj_set_style_text_opa(mode_icon, LV_OPA_40, 0);
+        }
+
+        lv_obj_t* name = lv_label_create(hrow);
         lv_label_set_text(name, kModeNames[i]);
+        lv_obj_set_style_text_color(name, selected ? AccentInkColor() : ThemeTextColor(), 0);
+        if (disabled) {
+            lv_obj_set_style_text_opa(name, LV_OPA_40, 0);
+        }
+        lv_obj_set_flex_grow(name, 1);
+
+        if (selected) {
+            lv_obj_t* check = MakeIconLabel(hrow, MATERIAL_SYMBOLS_CHECK, false);
+            lv_obj_set_style_text_color(check, AccentInkColor(), 0);
+        }
+
         lv_obj_t* hint = lv_label_create(tile);
-        lv_label_set_text(hint, kModeHints[i]);
-        lv_obj_set_style_text_opa(hint, LV_OPA_60, 0);
-        Bind(tile, Action::FacePick, i);
+        if (disabled) {
+            lv_label_set_text(hint, "模型缺失不可用");
+            lv_obj_set_style_text_color(hint, ThemeTextColor(), 0);
+            lv_obj_set_style_text_opa(hint, LV_OPA_40, 0);
+        } else {
+            lv_label_set_text(hint, kModeHints[i]);
+            lv_obj_set_style_text_color(hint, selected ? AccentInkColor() : ThemeTextColor(), 0);
+            lv_obj_set_style_text_opa(hint, selected ? LV_OPA_90 : LV_OPA_70, 0);
+        }
+
+        if (!disabled) {
+            Bind(tile, Action::FacePick, i);
+        } else {
+            lv_obj_remove_flag(tile, LV_OBJ_FLAG_CLICKABLE);
+        }
     }
 
+    MakeSectionLabel(content, "识别参数");
     {
         Settings settings("face", false);
         int interval = settings.GetInt("interval_s", 5);
@@ -937,37 +1803,55 @@ void SettingsUi::ShowFacePage() {
         int cooldown = settings.GetInt("cooldown_s", 8);
         int threshold = settings.GetInt("threshold", 60);
         int known_only = settings.GetInt("known_only", 1);
-        // Only the two everyday knobs live on screen; interval, threshold and
-        // known_only stay reachable over MCP (self.face.param_set) or HTTP.
         (void)interval;
         (void)threshold;
         (void)known_only;
         char text[24];
         snprintf(text, sizeof(text), "%d 秒", duration);
-        MakeListItem(body, MATERIAL_SYMBOLS_CHECK, "持续确认", text, Action::FaceParamCycle, 1,
+        MakeListItem(content, MATERIAL_SYMBOLS_CHECK, "持续确认", text, Action::FaceParamCycle, 1,
                      MATERIAL_SYMBOLS_KEYBOARD_ARROW_RIGHT);
         snprintf(text, sizeof(text), "%d 秒", cooldown);
-        MakeListItem(body, MATERIAL_SYMBOLS_VOLUME_OFF, "唤醒冷却", text, Action::FaceParamCycle, 2,
-                     MATERIAL_SYMBOLS_KEYBOARD_ARROW_RIGHT);
+        MakeListItem(content, MATERIAL_SYMBOLS_VOLUME_OFF, "唤醒冷却", text, Action::FaceParamCycle,
+                     2, MATERIAL_SYMBOLS_KEYBOARD_ARROW_RIGHT);
     }
 
-    lv_obj_t* label = lv_label_create(body);
-    lv_label_set_text(label, "识别服务地址（识别唤醒模式使用）");
+    MakeSectionLabel(content, "服务配置");
+    lv_obj_t* label = lv_label_create(content);
+    lv_label_set_text(label, "识别服务地址（智能问候/哨兵模式使用）");
+    lv_obj_set_style_text_color(label, ThemeTextColor(), 0);
+    lv_obj_set_style_text_opa(label, LV_OPA_60, 0);
+    lv_obj_set_style_pad_left(label, 4, 0);
 
-    textarea_ = lv_textarea_create(body);
-    lv_obj_set_width(textarea_, LV_PCT(100));
-    lv_obj_set_height(textarea_, kButtonHeight);
-    lv_obj_set_style_radius(textarea_, 12, 0);
-    lv_textarea_set_one_line(textarea_, true);
-    lv_textarea_set_max_length(textarea_, 96);
-    lv_textarea_set_placeholder_text(textarea_, "http://192.168.x.x:8001/recognize");
+    textarea_ = MakeTextArea(content, "http://192.168.x.x:8001/recognize", 96);
     if (!endpoint.empty()) {
         lv_textarea_set_text(textarea_, endpoint.c_str());
     }
 
-    MakeTextButton(body, MATERIAL_SYMBOLS_CHECK, "保存", Action::FaceSave, 0, true);
+    MakeTextButton(content, MATERIAL_SYMBOLS_CHECK, "保存设置", Action::FaceSave, 0, true);
 
-    keyboard_ = MakeKeyboard(body, textarea_, Action::FaceSave);
+    // Keyboard at bottom, hidden by default; focused on textarea_ reveals it
+    keyboard_ = MakeKeyboard(body, textarea_, Action::FaceSave, false);
+    lv_obj_add_flag(keyboard_, LV_OBJ_FLAG_HIDDEN);
+
+    lv_obj_add_event_cb(
+        textarea_,
+        [](lv_event_t* e) {
+            auto* self = static_cast<SettingsUi*>(lv_event_get_user_data(e));
+            if (self != nullptr && self->keyboard_ != nullptr) {
+                lv_obj_clear_flag(self->keyboard_, LV_OBJ_FLAG_HIDDEN);
+                lv_obj_scroll_to_view(self->textarea_, LV_ANIM_ON);
+            }
+        },
+        LV_EVENT_FOCUSED, this);
+    lv_obj_add_event_cb(
+        textarea_,
+        [](lv_event_t* e) {
+            auto* self = static_cast<SettingsUi*>(lv_event_get_user_data(e));
+            if (self != nullptr && self->keyboard_ != nullptr) {
+                lv_obj_add_flag(self->keyboard_, LV_OBJ_FLAG_HIDDEN);
+            }
+        },
+        LV_EVENT_DEFOCUSED, this);
 }
 
 void SettingsUi::ShowDisplaySettings() {
@@ -978,42 +1862,129 @@ void SettingsUi::ShowDisplaySettings() {
         pending_rotation_ = current;
     }
 
-    lv_obj_t* body = BuildPage("屏幕方向", Action::Close, false);
+    lv_obj_t* body = BuildPage("显示与系统", Action::Close, false);
+    lv_obj_t* content = MakeScrollArea(body);
 
-    lv_obj_t* grid = lv_obj_create(body);
+    MakeSectionLabel(content, "外观风格");
+    {
+        lv_obj_t* theme_grid = lv_obj_create(content);
+        lv_obj_remove_style_all(theme_grid);
+        lv_obj_set_width(theme_grid, LV_PCT(100));
+        lv_obj_set_height(theme_grid, LV_SIZE_CONTENT);
+        lv_obj_set_flex_flow(theme_grid, LV_FLEX_FLOW_ROW);
+        lv_obj_set_style_pad_column(theme_grid, 12, 0);
+        lv_obj_set_scrollbar_mode(theme_grid, LV_SCROLLBAR_MODE_OFF);
+        lv_obj_remove_flag(theme_grid, LV_OBJ_FLAG_SCROLLABLE);
+
+        bool is_dark = !IsLightTheme();
+        const char* theme_titles[2] = {"明亮模式", "暗黑模式"};
+        const char* theme_glyphs[2] = {MATERIAL_SYMBOLS_BRIGHTNESS_6,
+                                       MATERIAL_SYMBOLS_BRIGHTNESS_6};
+
+        for (int i = 0; i < 2; i++) {
+            bool selected = (i == 1) == is_dark;
+            lv_obj_t* tile = lv_button_create(theme_grid);
+            lv_obj_remove_style_all(tile);
+            lv_obj_set_flex_grow(tile, 1);
+            lv_obj_set_height(tile, 66);
+            lv_obj_set_style_radius(tile, kCardRadius, 0);
+            lv_obj_set_style_shadow_width(tile, 0, 0);
+            lv_obj_set_style_bg_color(tile, selected ? AccentWashStrongColor() : CardColor(), 0);
+            lv_obj_set_style_bg_opa(tile, LV_OPA_90, 0);
+            lv_obj_set_style_border_width(tile, selected ? 2 : 1, 0);
+            lv_obj_set_style_border_color(tile, selected ? AccentColor() : SurfaceBorderColor(), 0);
+            lv_obj_set_style_border_opa(tile, selected ? LV_OPA_COVER : LV_OPA_60, 0);
+            ApplyPressFeedback(tile, selected ? AccentWashStrongColor() : CardColor());
+            lv_obj_set_flex_flow(tile, LV_FLEX_FLOW_ROW);
+            lv_obj_set_flex_align(tile, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
+                                  LV_FLEX_ALIGN_CENTER);
+            lv_obj_set_style_pad_hor(tile, 16, 0);
+            lv_obj_set_style_pad_ver(tile, 0, 0);
+            lv_obj_set_style_pad_column(tile, 12, 0);
+            lv_obj_remove_flag(tile, LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_add_flag(tile, LV_OBJ_FLAG_SCROLL_CHAIN_VER);
+            lv_obj_add_flag(tile, LV_OBJ_FLAG_CLICKABLE);
+
+            lv_obj_t* badge = MakeIconBadge(tile, theme_glyphs[i], false);
+            lv_obj_set_size(badge, 40, 40);
+            lv_obj_set_style_bg_color(badge, selected ? AccentColor() : IconBadgeNeutralColor(), 0);
+            lv_obj_t* badge_icon = lv_obj_get_child(badge, 0);
+            if (badge_icon != nullptr) {
+                lv_obj_set_style_text_color(
+                    badge_icon, selected ? lv_color_hex(kSenseCraftInk) : ThemeTextColor(), 0);
+            }
+
+            // One line only: badge on the left, label in the middle, check on
+            // the right. The previous stacked title/subtitle pair squeezed two
+            // 30 px lines into a 76 px card.
+            lv_obj_t* label = lv_label_create(tile);
+            lv_label_set_text(label, theme_titles[i]);
+            lv_obj_set_style_text_color(label, selected ? AccentInkColor() : ThemeTextColor(), 0);
+            lv_obj_set_flex_grow(label, 1);
+            lv_label_set_long_mode(label, LV_LABEL_LONG_DOT);
+            lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_LEFT, 0);
+
+            if (selected) {
+                lv_obj_t* check = MakeIconLabel(tile, MATERIAL_SYMBOLS_CHECK, false);
+                lv_obj_set_style_text_color(check, AccentInkColor(), 0);
+            }
+
+            Bind(tile, Action::ThemePick, i);
+        }
+    }
+
+    MakeSectionLabel(content, "屏幕方向");
+
+    lv_obj_t* grid = lv_obj_create(content);
     lv_obj_remove_style_all(grid);
     lv_obj_set_width(grid, LV_PCT(100));
-    lv_obj_set_flex_grow(grid, 1);
-    lv_obj_set_flex_flow(grid, LV_FLEX_FLOW_ROW_WRAP);
-    lv_obj_set_style_pad_row(grid, kGap, 0);
-    lv_obj_set_style_pad_column(grid, kGap, 0);
+    lv_obj_set_height(grid, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(grid, LV_FLEX_FLOW_ROW);
+    lv_obj_set_style_pad_column(grid, 10, 0);
     lv_obj_set_scrollbar_mode(grid, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_remove_flag(grid, LV_OBJ_FLAG_SCROLLABLE);
 
     for (int i = 0; i < 4; i++) {
         int degrees = kRotationChoices[i];
         bool selected = degrees == pending_rotation_;
+        bool is_current = degrees == current;
 
         lv_obj_t* tile = lv_button_create(grid);
-        lv_obj_set_size(tile, LV_PCT(47), 160);
+        lv_obj_remove_style_all(tile);
+        lv_obj_set_flex_grow(tile, 1);
+        lv_obj_set_height(tile, 58);
         lv_obj_set_style_radius(tile, kCardRadius, 0);
         lv_obj_set_style_shadow_width(tile, 0, 0);
-        lv_obj_set_style_bg_color(tile, selected ? lv_color_hex(kAccentColor) : CardColor(), 0);
-        if (selected) {
-            lv_obj_set_style_text_color(tile, lv_color_hex(0xFFFFFF), 0);
-        }
-        lv_obj_set_flex_flow(tile, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_style_bg_color(tile, selected ? AccentWashStrongColor() : CardColor(), 0);
+        lv_obj_set_style_bg_opa(tile, LV_OPA_90, 0);
+        lv_obj_set_style_border_width(tile, selected ? 2 : 1, 0);
+        lv_obj_set_style_border_color(tile, selected ? AccentColor() : SurfaceBorderColor(), 0);
+        lv_obj_set_style_border_opa(tile, selected ? LV_OPA_COVER : LV_OPA_60, 0);
+        ApplyPressFeedback(tile, selected ? AccentWashStrongColor() : CardColor());
+        lv_obj_set_flex_flow(tile, LV_FLEX_FLOW_ROW);
         lv_obj_set_flex_align(tile, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER,
                               LV_FLEX_ALIGN_CENTER);
-        lv_obj_set_style_pad_row(tile, 8, 0);
+        lv_obj_set_style_pad_all(tile, 6, 0);
+        lv_obj_set_style_pad_row(tile, 0, 0);
+        lv_obj_remove_flag(tile, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(tile, LV_OBJ_FLAG_SCROLL_CHAIN_VER);
+        lv_obj_add_flag(tile, LV_OBJ_FLAG_CLICKABLE);
 
-        MakeIconLabel(tile, MATERIAL_SYMBOLS_REPEAT, true);
+        // Degree and "current" share one label, so the 58 px tile cannot stack
+        // them into two lines.
         lv_obj_t* label = lv_label_create(tile);
-        char text[24];
-        snprintf(text, sizeof(text), "%d°%s", degrees, degrees == current ? "  (当前)" : "");
-        lv_label_set_text(label, text);
+        char deg_text[24];
+        snprintf(deg_text, sizeof(deg_text), "%d°%s", degrees, is_current ? " (当前)" : "");
+        lv_label_set_text(label, deg_text);
+        lv_obj_set_style_text_color(label, selected ? AccentInkColor() : ThemeTextColor(), 0);
+        lv_obj_set_width(label, LV_PCT(100));
+        lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_CENTER, 0);
+        lv_label_set_long_mode(label, LV_LABEL_LONG_DOT);
+
         Bind(tile, Action::RotationPick, i);
     }
 
+    MakeSectionLabel(content, "电源管理");
     {
         Settings settings("power", false);
         int dim_s = settings.GetInt("dim_s", 60);
@@ -1022,14 +1993,153 @@ void SettingsUi::ShowDisplaySettings() {
         snprintf(dim_text, sizeof(dim_text), dim_s == 0 ? "关" : "%d 分钟", dim_s / 60);
         char off_text[24];
         snprintf(off_text, sizeof(off_text), off_s == 0 ? "关" : "%d 分钟", off_s / 60);
-        MakeListItem(body, MATERIAL_SYMBOLS_REPEAT, "自动息屏", dim_text, Action::SleepDimCycle, 0,
-                     MATERIAL_SYMBOLS_KEYBOARD_ARROW_RIGHT);
-        MakeListItem(body, MATERIAL_SYMBOLS_POWER_SETTINGS_NEW, "无操作关机", off_text,
-                     Action::SleepOffCycle, 0, MATERIAL_SYMBOLS_KEYBOARD_ARROW_RIGHT);
+
+        auto make_power_item = [&](const char* icon, const char* title, const char* value, Action action) {
+            lv_obj_t* card = MakeCard(content);
+            lv_obj_set_height(card, 68);
+            lv_obj_set_style_pad_hor(card, 16, 0);
+            lv_obj_set_style_pad_ver(card, 0, 0);
+            lv_obj_set_style_pad_column(card, 12, 0);
+            lv_obj_set_flex_flow(card, LV_FLEX_FLOW_ROW);
+            lv_obj_set_flex_align(card, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
+                                  LV_FLEX_ALIGN_CENTER);
+            lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);
+            Bind(card, action, 0);
+
+            lv_obj_t* badge = MakeIconBadge(card, icon, false);
+            lv_obj_set_size(badge, 40, 40);
+            lv_obj_set_style_bg_color(badge, IconBadgeNeutralColor(), 0);
+            lv_obj_t* badge_icon = lv_obj_get_child(badge, 0);
+            if (badge_icon != nullptr) {
+                lv_obj_set_style_text_color(badge_icon, ThemeTextColor(), 0);
+            }
+
+            lv_obj_t* title_label = lv_label_create(card);
+            lv_label_set_text(title_label, title);
+            lv_obj_set_style_text_color(title_label, ThemeTextColor(), 0);
+            lv_obj_set_flex_grow(title_label, 1);
+            lv_label_set_long_mode(title_label, LV_LABEL_LONG_DOT);
+            lv_obj_set_style_text_align(title_label, LV_TEXT_ALIGN_LEFT, 0);
+
+            lv_obj_t* val_label = lv_label_create(card);
+            lv_label_set_text(val_label, value);
+            lv_obj_set_style_text_color(val_label, ThemeTextColor(), 0);
+            lv_obj_set_style_text_opa(val_label, LV_OPA_70, 0);
+
+            lv_obj_t* trailing = MakeIconLabel(card, MATERIAL_SYMBOLS_KEYBOARD_ARROW_RIGHT, false);
+            lv_obj_set_style_text_opa(trailing, LV_OPA_40, 0);
+            return card;
+        };
+
+        make_power_item(MATERIAL_SYMBOLS_SCHEDULE, "自动息屏", dim_text, Action::SleepDimCycle);
+        make_power_item(MATERIAL_SYMBOLS_POWER_SETTINGS_NEW, "无操作关机", off_text, Action::SleepOffCycle);
     }
 
-    MakeTextButton(body, MATERIAL_SYMBOLS_POWER_SETTINGS_NEW, "保存并重启", Action::RotationSave,
-                   0, true);
+    bool rotation_changed = (pending_rotation_ != current);
+    lv_obj_t* save_btn = MakeTextButton(content, MATERIAL_SYMBOLS_POWER_SETTINGS_NEW,
+                   rotation_changed ? "保存屏幕方向并重启" : "屏幕方向已是当前设置",
+                   Action::RotationSave, 0, rotation_changed);
+    lv_obj_set_height(save_btn, 64);
+
+    MakeSectionLabel(content, "设备信息");
+    {
+        lv_obj_t* toggle_card = MakeCard(content);
+        lv_obj_set_height(toggle_card, 68);
+        lv_obj_set_style_pad_hor(toggle_card, 16, 0);
+        lv_obj_set_style_pad_ver(toggle_card, 0, 0);
+        lv_obj_set_style_pad_column(toggle_card, 12, 0);
+        lv_obj_set_flex_flow(toggle_card, LV_FLEX_FLOW_ROW);
+        lv_obj_set_flex_align(toggle_card, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
+                              LV_FLEX_ALIGN_CENTER);
+        lv_obj_add_flag(toggle_card, LV_OBJ_FLAG_CLICKABLE);
+        Bind(toggle_card, Action::DeviceInfoToggle, 0);
+
+        lv_obj_t* badge = MakeIconBadge(toggle_card, MATERIAL_SYMBOLS_INFO, false);
+        lv_obj_set_size(badge, 40, 40);
+        lv_obj_set_style_bg_color(badge, IconBadgeNeutralColor(), 0);
+        lv_obj_t* badge_icon = lv_obj_get_child(badge, 0);
+        if (badge_icon != nullptr) {
+            lv_obj_set_style_text_color(badge_icon, ThemeTextColor(), 0);
+        }
+
+        lv_obj_t* title_label = lv_label_create(toggle_card);
+        lv_label_set_text(title_label, "网络与 MAC 地址");
+        lv_obj_set_style_text_color(title_label, ThemeTextColor(), 0);
+        lv_obj_set_flex_grow(title_label, 1);
+        lv_label_set_long_mode(title_label, LV_LABEL_LONG_DOT);
+        lv_obj_set_style_text_align(title_label, LV_TEXT_ALIGN_LEFT, 0);
+
+        lv_obj_t* state_label = lv_label_create(toggle_card);
+        lv_label_set_text(state_label, device_info_expanded_ ? "收起" : "展开");
+        lv_obj_set_style_text_color(state_label, ThemeTextColor(), 0);
+        lv_obj_set_style_text_opa(state_label, LV_OPA_70, 0);
+
+        lv_obj_t* trailing = MakeIconLabel(toggle_card, MATERIAL_SYMBOLS_KEYBOARD_ARROW_RIGHT, false);
+        lv_obj_set_style_text_opa(trailing, LV_OPA_40, 0);
+
+        if (device_info_expanded_) {
+            std::string mac_str = "未获取";
+            std::string ip_str = "未连接";
+            // Read MAC and IP from the local STA netif so LVGL never blocks on
+            // an ESP-Hosted C6 RPC or races with WifiStation's cached IP string.
+            esp_netif_t* sta_netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+            if (sta_netif != nullptr) {
+                uint8_t mac[6] = {};
+                auto is_zero = [](const uint8_t m[6]) {
+                    return (m[0] | m[1] | m[2] | m[3] | m[4] | m[5]) == 0;
+                };
+                if (esp_netif_get_mac(sta_netif, mac) == ESP_OK && !is_zero(mac)) {
+                    char buf[18];
+                    snprintf(buf, sizeof(buf), "%02X:%02X:%02X:%02X:%02X:%02X",
+                             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+                    mac_str = buf;
+                }
+                esp_netif_ip_info_t ip_info = {};
+                if (WifiManager::GetInstance().IsConnected() &&
+                    esp_netif_get_ip_info(sta_netif, &ip_info) == ESP_OK &&
+                    ip_info.ip.addr != 0) {
+                    char ip_buf[16];
+                    esp_ip4addr_ntoa(&ip_info.ip, ip_buf, sizeof(ip_buf));
+                    ip_str = ip_buf;
+                }
+            }
+
+            lv_obj_t* detail_card = MakeCard(content);
+            lv_obj_set_height(detail_card, LV_SIZE_CONTENT);
+            lv_obj_set_flex_flow(detail_card, LV_FLEX_FLOW_COLUMN);
+            lv_obj_set_flex_align(detail_card, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START,
+                                  LV_FLEX_ALIGN_START);
+            lv_obj_set_style_pad_hor(detail_card, 18, 0);
+            lv_obj_set_style_pad_ver(detail_card, 14, 0);
+            lv_obj_set_style_pad_row(detail_card, 12, 0);
+
+            auto add_info_row = [&](const char* key, const std::string& val) {
+                lv_obj_t* row = lv_obj_create(detail_card);
+                lv_obj_remove_style_all(row);
+                lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+                lv_obj_set_width(row, LV_PCT(100));
+                lv_obj_set_height(row, LV_SIZE_CONTENT);
+                lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+                lv_obj_set_flex_align(row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER,
+                                      LV_FLEX_ALIGN_CENTER);
+                lv_obj_set_style_pad_column(row, 12, 0);
+
+                lv_obj_t* k = lv_label_create(row);
+                lv_label_set_text(k, key);
+                lv_obj_set_style_text_color(k, ThemeTextColor(), 0);
+                lv_obj_set_style_text_opa(k, LV_OPA_70, 0);
+
+                lv_obj_t* v = lv_label_create(row);
+                lv_label_set_text(v, val.c_str());
+                lv_obj_set_style_text_color(v, ThemeTextColor(), 0);
+            };
+
+            add_info_row("Wi-Fi MAC", mac_str);
+            add_info_row("当前 IP", ip_str);
+
+            lv_obj_scroll_to_view(detail_card, LV_ANIM_OFF);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1045,28 +2155,66 @@ void SettingsUi::ShowVolumeSettings() {
     }
 
     lv_obj_t* body = BuildPage("音量", Action::Close, false);
+    MakeSectionLabel(body, "媒体音量");
 
     lv_obj_t* card = MakeCard(body);
-    lv_obj_set_height(card, 120);
-    MakeIconLabel(card, volume == 0 ? MATERIAL_SYMBOLS_VOLUME_OFF : MATERIAL_SYMBOLS_VOLUME_UP,
-                  true);
-    volume_value_ = lv_label_create(card);
-    lv_label_set_text_fmt(volume_value_, "%d%%", volume);
-    lv_obj_set_flex_grow(volume_value_, 1);
-    lv_obj_set_style_text_align(volume_value_, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_obj_set_height(card, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(card, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+    lv_obj_set_style_pad_all(card, 24, 0);
+    lv_obj_set_style_pad_row(card, 26, 0);
 
-    volume_slider_ = lv_slider_create(body);
+    lv_obj_t* head = lv_obj_create(card);
+    lv_obj_remove_style_all(head);
+    lv_obj_set_width(head, LV_PCT(100));
+    lv_obj_set_height(head, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(head, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(head, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(head, 16, 0);
+    lv_obj_remove_flag(head, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(head, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scrollbar_mode(head, LV_SCROLLBAR_MODE_OFF);
+
+    lv_obj_t* badge = lv_obj_create(head);
+    lv_obj_remove_style_all(badge);
+    lv_obj_set_size(badge, 52, 52);
+    lv_obj_set_style_radius(badge, 16, 0);
+    lv_obj_set_style_bg_color(badge, AccentWashStrongColor(), 0);
+    lv_obj_set_style_bg_opa(badge, LV_OPA_COVER, 0);
+    lv_obj_remove_flag(badge, LV_OBJ_FLAG_CLICKABLE);
+    volume_icon_ = MakeIconLabel(badge, VolumeGlyph(volume), true);
+    lv_obj_set_style_text_color(volume_icon_, AccentInkColor(), 0);
+    lv_obj_center(volume_icon_);
+
+    lv_obj_t* title = lv_label_create(head);
+    lv_label_set_text(title, "输出音量");
+    lv_obj_set_flex_grow(title, 1);
+
+    volume_value_ = lv_label_create(head);
+    lv_label_set_text_fmt(volume_value_, "%d%%", volume);
+    lv_obj_set_style_text_color(volume_value_, AccentInkColor(), 0);
+
+    volume_slider_ = lv_slider_create(card);
     lv_obj_set_width(volume_slider_, LV_PCT(100));
     lv_obj_set_height(volume_slider_, kSliderHeight);
     lv_slider_set_range(volume_slider_, 0, 100);
     lv_slider_set_value(volume_slider_, volume, LV_ANIM_OFF);
-    lv_obj_set_style_bg_color(volume_slider_, CardColor(), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(volume_slider_, TrackColor(), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(volume_slider_, LV_OPA_COVER, LV_PART_MAIN);
     lv_obj_set_style_radius(volume_slider_, kSliderHeight / 2, LV_PART_MAIN);
-    lv_obj_set_style_bg_color(volume_slider_, lv_color_hex(kAccentColor), LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(volume_slider_, AccentColor(), LV_PART_INDICATOR);
     lv_obj_set_style_radius(volume_slider_, kSliderHeight / 2, LV_PART_INDICATOR);
-    lv_obj_set_style_bg_color(volume_slider_, lv_color_hex(kAccentColor), LV_PART_KNOB);
-    lv_obj_set_style_pad_all(volume_slider_, 10, LV_PART_KNOB);
-    lv_obj_set_ext_click_area(volume_slider_, 16);
+    lv_obj_set_style_bg_color(volume_slider_, lv_color_white(), LV_PART_KNOB);
+    lv_obj_set_style_bg_opa(volume_slider_, LV_OPA_COVER, LV_PART_KNOB);
+    lv_obj_set_style_radius(volume_slider_, LV_RADIUS_CIRCLE, LV_PART_KNOB);
+    lv_obj_set_style_pad_all(volume_slider_, 12, LV_PART_KNOB);
+    lv_obj_set_style_border_width(volume_slider_, 4, LV_PART_KNOB);
+    lv_obj_set_style_border_color(volume_slider_, AccentColor(), LV_PART_KNOB);
+    lv_obj_set_style_shadow_width(volume_slider_, 0, LV_PART_KNOB);
+    lv_obj_set_style_transform_scale(
+        volume_slider_, 264,
+        (lv_style_selector_t)LV_PART_KNOB | (lv_style_selector_t)LV_STATE_PRESSED);
+    lv_obj_set_ext_click_area(volume_slider_, 22);
     lv_obj_add_event_cb(volume_slider_, VolumeSliderThunk, LV_EVENT_VALUE_CHANGED, this);
     lv_obj_add_event_cb(volume_slider_, VolumeSliderThunk, LV_EVENT_RELEASED, this);
     lv_obj_add_event_cb(volume_slider_, VolumeSliderThunk, LV_EVENT_PRESS_LOST, this);
@@ -1075,10 +2223,18 @@ void SettingsUi::ShowVolumeSettings() {
                    volume == 0 ? "取消静音" : "静音", Action::VolumeMute, 0, false);
 
     lv_obj_t* hint = lv_label_create(body);
-    lv_label_set_text(hint, "松手时才写入设置，拖动过程只做预览。");
+    lv_label_set_text(hint, "松手时写入设置，拖动过程只做预览。");
     lv_obj_set_width(hint, LV_PCT(100));
     lv_label_set_long_mode(hint, LV_LABEL_LONG_WRAP);
-    lv_obj_set_style_opa(hint, LV_OPA_60, 0);
+    lv_obj_set_style_text_opa(hint, LV_OPA_50, 0);
+    lv_obj_set_style_pad_left(hint, 4, 0);
+}
+
+void SettingsUi::UpdateVolumeIcon(int volume) {
+    if (volume_icon_ == nullptr) {
+        return;
+    }
+    lv_label_set_text(volume_icon_, VolumeGlyph(volume));
 }
 
 void SettingsUi::ShowRotationConfirm() {
@@ -1111,9 +2267,18 @@ void SettingsUi::CommitRotation() {
         return;
     }
     ESP_LOGI(TAG, "Saved rotation=%d, rebooting", pending_rotation_);
+    char msg[64];
+    snprintf(msg, sizeof(msg), "已保存 %d°，正在重启 ...", pending_rotation_);
+    ShowRebooting("屏幕方向", msg);
+}
+
+void SettingsUi::ShowRebooting(const char* title, const char* message) {
+    if (rebooting_.exchange(true)) {
+        return;
+    }
     operation_active_ = true;
 
-    lv_obj_t* body = BuildPage("屏幕方向", Action::ShowDisplay, false);
+    lv_obj_t* body = BuildPage(title, Action::Close, false, false);
     lv_obj_t* box = lv_obj_create(body);
     lv_obj_remove_style_all(box);
     lv_obj_set_width(box, LV_PCT(100));
@@ -1125,18 +2290,26 @@ void SettingsUi::CommitRotation() {
 
     lv_obj_t* spinner = lv_spinner_create(box);
     lv_obj_set_size(spinner, 96, 96);
-    lv_obj_set_style_arc_color(spinner, lv_color_hex(kAccentColor), LV_PART_INDICATOR);
+    lv_obj_set_style_arc_color(spinner, AccentColor(), LV_PART_INDICATOR);
 
     lv_obj_t* label = lv_label_create(box);
-    lv_label_set_text_fmt(label, "已保存 %d°，正在重启 ...", pending_rotation_);
+    lv_label_set_text(label, message);
+    lv_obj_set_width(label, LV_PCT(90));
+    lv_label_set_long_mode(label, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_CENTER, 0);
 
-    xTaskCreate(
+    BaseType_t ok = xTaskCreate(
         [](void*) {
-            vTaskDelay(pdMS_TO_TICKS(2000));
-            Application::GetInstance().Reboot();
+            vTaskDelay(pdMS_TO_TICKS(1000));
+            Application::GetInstance().Schedule([]() { Application::GetInstance().Reboot(); });
+            vTaskDelay(pdMS_TO_TICKS(3000));
+            esp_restart();
             vTaskDelete(nullptr);
         },
-        "d1001_reboot", 4096, nullptr, 3, nullptr);
+        "d1001_reboot", 6144, nullptr, 3, nullptr);
+    if (ok != pdPASS) {
+        esp_restart();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1144,9 +2317,12 @@ void SettingsUi::CommitRotation() {
 // ---------------------------------------------------------------------------
 
 void SettingsUi::HandleAction(Action action, int index) {
+    if (closing_.load() || rebooting_.load()) {
+        return;
+    }
     switch (action) {
         case Action::Close:
-            if (operation_active_) {
+            if (operation_active_ || rebooting_.load()) {
                 return;
             }
             Close();
@@ -1154,6 +2330,36 @@ void SettingsUi::HandleAction(Action action, int index) {
         case Action::ShowDisplay:
             ShowDisplaySettings();
             return;
+        case Action::ThemePick: {
+            bool pick_dark = (index == 1);
+            bool is_current_dark = !IsLightTheme();
+            if (pick_dark == is_current_dark) {
+                return;
+            }
+            const char* theme_name = pick_dark ? "dark" : "light";
+            auto* next_theme = LvglThemeManager::GetInstance().GetTheme(theme_name);
+            if (next_theme == nullptr || display_ == nullptr) {
+                return;
+            }
+            display_->SetTheme(next_theme);
+            {
+                Settings settings("display", true);
+                settings.SetString("theme", theme_name);
+            }
+            // LcdDisplay::SetTheme() repaints the display chrome but leaves the
+            // active screen background at the value written by SetupUI(). Sync
+            // it explicitly so nothing beneath the overlay keeps the old theme
+            // while the page is rebuilt.
+            lv_obj_t* screen = lv_screen_active();
+            lv_obj_set_style_bg_color(screen, ScreenBackground(), 0);
+            lv_obj_set_style_text_color(screen, ThemeTextColor(), 0);
+            if (root_ != nullptr) {
+                lv_obj_set_style_bg_color(root_, ScreenBackground(), 0);
+                lv_obj_set_style_text_color(root_, ThemeTextColor(), 0);
+            }
+            ShowDisplaySettings();
+            return;
+        }
         case Action::WifiRescan:
             ShowWifiPage();
             return;
@@ -1176,13 +2382,13 @@ void SettingsUi::HandleAction(Action action, int index) {
         }
         case Action::WifiPickScanned:
             if (index >= 0 && index < (int)scan_results_.size()) {
-                ShowPasswordInput(scan_results_[index].ssid, scan_results_[index].encrypted);
+                ShowPasswordInput(scan_results_[index].ssid, scan_results_[index].encrypted,
+                                  scan_results_[index].channel);
             }
             return;
         case Action::WifiTogglePassword:
             if (textarea_ != nullptr) {
-                lv_textarea_set_password_mode(textarea_,
-                                              !lv_textarea_get_password_mode(textarea_));
+                lv_textarea_set_password_mode(textarea_, !lv_textarea_get_password_mode(textarea_));
             }
             return;
         case Action::WifiPasswordCancel:
@@ -1197,10 +2403,12 @@ void SettingsUi::HandleAction(Action action, int index) {
                 return;
             }
             std::string ssid = pending_ssid_;
+            uint8_t channel = pending_channel_;
             operation_active_ = true;
+            connect_generation_++;
             ShowConnecting(ssid);
             if (connect_cb_) {
-                connect_cb_(ssid, password);
+                connect_cb_(ssid, password, channel);
             }
             return;
         }
@@ -1214,12 +2422,15 @@ void SettingsUi::HandleAction(Action action, int index) {
             }
             std::string ssid = list[index].ssid;
             std::string password = list[index].password;
+            uint8_t channel = list[index].channel;
             pending_ssid_ = ssid;
             pending_encrypted_ = !password.empty();
+            pending_channel_ = channel;
             operation_active_ = true;
+            connect_generation_++;
             ShowConnecting(ssid);
             if (connect_cb_) {
-                connect_cb_(ssid, password);
+                connect_cb_(ssid, password, channel);
             }
             return;
         }
@@ -1234,7 +2445,7 @@ void SettingsUi::HandleAction(Action action, int index) {
             if (operation_active_) {
                 return;
             }
-            ShowWifiPage();
+            ShowWifiList();
             return;
         case Action::RotationPick:
             if (index >= 0 && index < 4) {
@@ -1290,13 +2501,16 @@ void SettingsUi::HandleAction(Action action, int index) {
             ShowDisplaySettings();
             break;
         }
+        case Action::DeviceInfoToggle:
+            device_info_expanded_ = !device_info_expanded_;
+            ShowDisplaySettings();
+            break;
         case Action::FacePick:
             pending_face_mode_ = index;
             ShowFacePage();
             break;
         case Action::FaceSave: {
-            std::string endpoint =
-                textarea_ != nullptr ? lv_textarea_get_text(textarea_) : "";
+            std::string endpoint = textarea_ != nullptr ? lv_textarea_get_text(textarea_) : "";
             if (face_apply_) {
                 face_apply_(pending_face_mode_, endpoint);
             }
@@ -1304,13 +2518,10 @@ void SettingsUi::HandleAction(Action action, int index) {
             break;
         }
         case Action::FaceParamCycle: {
-            static const char* kKeys[5] = {"interval_s", "duration_s", "cooldown_s",
-                                           "threshold", "known_only"};
-            static const int kChoices[5][4] = {{1, 3, 5, 10},
-                                               {1, 2, 3, -1},
-                                               {3, 8, 15, 30},
-                                               {50, 60, 70, 80},
-                                               {1, 0, -1, -1}};
+            static const char* kKeys[5] = {"interval_s", "duration_s", "cooldown_s", "threshold",
+                                           "known_only"};
+            static const int kChoices[5][4] = {
+                {1, 3, 5, 10}, {1, 2, 3, -1}, {3, 8, 15, 30}, {50, 60, 70, 80}, {1, 0, -1, -1}};
             static const int kDefaults[5] = {5, 2, 8, 60, 1};
             Settings settings("face", true);
             int current = settings.GetInt(kKeys[index], kDefaults[index]);
@@ -1336,30 +2547,142 @@ void SettingsUi::HandleAction(Action action, int index) {
             ShowStaticIpPage();
             break;
         case Action::WifiStaticSave: {
+            if (rebooting_.load() || operation_active_) {
+                return;
+            }
+            if (Application::GetInstance().GetDeviceState() == kDeviceStateUpgrading) {
+                if (static_status_label_ != nullptr) {
+                    lv_label_set_text(static_status_label_, "正在升级固件，请稍后再试");
+                    lv_obj_set_style_text_color(static_status_label_, lv_color_hex(kDangerColor), 0);
+                    lv_obj_set_style_text_opa(static_status_label_, LV_OPA_COVER, 0);
+                }
+                return;
+            }
             const char* keys[4] = {"static_ip", "static_gw", "static_mask", "static_dns"};
             std::string values[4];
             for (int i = 0; i < 4; i++) {
-                values[i] = static_ta_[i] != nullptr ? lv_textarea_get_text(static_ta_[i]) : "";
+                values[i] = static_ta_[i] != nullptr ? TrimAsciiWhitespace(lv_textarea_get_text(static_ta_[i])) : "";
             }
-            if (values[0].empty() || values[1].empty() || values[2].empty()) {
-                return;  // ip/gw/mask are required
-            }
-            {
-                Settings settings("wifi", true);
-                settings.SetInt("static_en", 1);
-                for (int i = 0; i < 4; i++) {
-                    settings.SetString(keys[i], values[i]);
+            esp_ip4_addr_t check_addr;
+            bool valid_ips = true;
+            for (int i = 0; i < 3; i++) {
+                if (values[i].empty() || esp_netif_str_to_ip4(values[i].c_str(), &check_addr) != ESP_OK) {
+                    valid_ips = false;
+                    break;
                 }
             }
-            esp_restart();
+            if (valid_ips && !values[3].empty()) {
+                if (esp_netif_str_to_ip4(values[3].c_str(), &check_addr) != ESP_OK) {
+                    valid_ips = false;
+                }
+            }
+            if (!valid_ips) {
+                if (static_status_label_ != nullptr) {
+                    lv_label_set_text(static_status_label_, "请输入有效的 IPv4 地址、网关与子网掩码");
+                    lv_obj_set_style_text_color(static_status_label_, lv_color_hex(kDangerColor), 0);
+                    lv_obj_set_style_text_opa(static_status_label_, LV_OPA_COVER, 0);
+                }
+                return;
+            }
+
+            nvs_handle_t handle = 0;
+            esp_err_t err = nvs_open("wifi", NVS_READWRITE, &handle);
+            if (err == ESP_OK) {
+                err = nvs_set_i32(handle, "static_en", 1);
+                for (int i = 0; i < 4 && err == ESP_OK; i++) {
+                    err = nvs_set_str(handle, keys[i], values[i].c_str());
+                }
+                if (err == ESP_OK) {
+                    err = nvs_commit(handle);
+                }
+                nvs_close(handle);
+            }
+            if (err != ESP_OK) {
+                if (static_status_label_ != nullptr) {
+                    lv_label_set_text(static_status_label_, "保存网络参数失败，请重试");
+                    lv_obj_set_style_text_color(static_status_label_, lv_color_hex(kDangerColor), 0);
+                    lv_obj_set_style_text_opa(static_status_label_, LV_OPA_COVER, 0);
+                }
+                return;
+            }
+            ShowRebooting("静态 IP", "已保存静态 IP，正在重启 ...");
             break;
         }
         case Action::WifiStaticUseDhcp: {
-            {
-                Settings settings("wifi", true);
-                settings.SetInt("static_en", 0);
+            if (rebooting_.load() || operation_active_) {
+                return;
             }
-            esp_restart();
+            if (Application::GetInstance().GetDeviceState() == kDeviceStateUpgrading) {
+                if (static_status_label_ != nullptr) {
+                    lv_label_set_text(static_status_label_, "正在升级固件，请稍后再试");
+                    lv_obj_set_style_text_color(static_status_label_, lv_color_hex(kDangerColor), 0);
+                    lv_obj_set_style_text_opa(static_status_label_, LV_OPA_COVER, 0);
+                }
+                return;
+            }
+            nvs_handle_t handle = 0;
+            esp_err_t err = nvs_open("wifi", NVS_READWRITE, &handle);
+            if (err == ESP_OK) {
+                err = nvs_set_i32(handle, "static_en", 0);
+                if (err == ESP_OK) {
+                    err = nvs_commit(handle);
+                }
+                nvs_close(handle);
+            }
+            if (err != ESP_OK) {
+                if (static_status_label_ != nullptr) {
+                    lv_label_set_text(static_status_label_, "保存网络参数失败，请重试");
+                    lv_obj_set_style_text_color(static_status_label_, lv_color_hex(kDangerColor), 0);
+                    lv_obj_set_style_text_opa(static_status_label_, LV_OPA_COVER, 0);
+                }
+                return;
+            }
+            ShowRebooting("静态 IP", "已切回 DHCP，正在重启 ...");
+            break;
+        }
+        case Action::WifiOtaUrl:
+            ShowOtaUrlPage();
+            break;
+        case Action::WifiOtaSave: {
+            if (rebooting_.load() || operation_active_ || textarea_ == nullptr) {
+                return;
+            }
+            std::string url = TrimAsciiWhitespace(lv_textarea_get_text(textarea_));
+            if (!wifi_config::IsValidOtaUrl(url)) {
+                if (ota_status_label_ != nullptr) {
+                    lv_label_set_text(ota_status_label_, "请输入 http:// 或 https:// 开头的有效地址");
+                    lv_obj_set_style_text_color(ota_status_label_, lv_color_hex(kDangerColor), 0);
+                    lv_obj_set_style_text_opa(ota_status_label_, LV_OPA_COVER, 0);
+                }
+                return;
+            }
+            std::string err;
+            if (!SaveOtaUrlForReboot(url, err)) {
+                if (ota_status_label_ != nullptr) {
+                    lv_label_set_text(ota_status_label_, err.c_str());
+                    lv_obj_set_style_text_color(ota_status_label_, lv_color_hex(kDangerColor), 0);
+                    lv_obj_set_style_text_opa(ota_status_label_, LV_OPA_COVER, 0);
+                }
+                return;
+            }
+            ShowRebooting("OTA 地址",
+                          url.empty() ? "已恢复默认服务，正在重启 ..." : "已保存服务地址，正在重启 ...");
+            break;
+        }
+        case Action::WifiOtaReset: {
+            if (rebooting_.load() || operation_active_) {
+                return;
+            }
+            std::string err;
+            if (!SaveOtaUrlForReboot("", err)) {
+                if (ota_status_label_ != nullptr) {
+                    lv_label_set_text(ota_status_label_, err.c_str());
+                    lv_obj_set_style_text_color(ota_status_label_, lv_color_hex(kDangerColor), 0);
+                    lv_obj_set_style_text_opa(ota_status_label_, LV_OPA_COVER, 0);
+                }
+                return;
+            }
+            ShowRebooting("OTA 地址", "已恢复默认服务，正在重启 ...");
             break;
         }
         case Action::VolumeMute: {
@@ -1377,5 +2700,8 @@ void SettingsUi::HandleAction(Action action, int index) {
             ShowVolumeSettings();
             return;
         }
+        case Action::WifiScanComplete:
+        case Action::WifiConnectComplete:
+            return;
     }
 }

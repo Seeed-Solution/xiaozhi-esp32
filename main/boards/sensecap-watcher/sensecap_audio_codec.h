@@ -3,9 +3,9 @@
 
 #include "audio_codec.h"
 
+#include <mutex>
 #include <esp_codec_dev.h>
 #include <esp_codec_dev_defaults.h>
-#include <mutex>
 
 class SensecapAudioCodec : public AudioCodec {
 private:
@@ -22,8 +22,6 @@ private:
     gpio_num_t pa_pin_ = GPIO_NUM_NC;
     
     void CreateDuplexChannels(gpio_num_t mclk, gpio_num_t bclk, gpio_num_t ws, gpio_num_t dout, gpio_num_t din);
-    void OpenInputDev();
-    void OpenOutputDev();
 
     virtual int Read(int16_t* dest, int samples) override;
     virtual int Write(const int16_t* data, int samples) override;
@@ -34,6 +32,7 @@ public:
         gpio_num_t pa_pin, uint8_t es8311_addr, uint8_t es7210_addr, bool input_reference);
     virtual ~SensecapAudioCodec();
 
+    virtual void Start() override;
     virtual void SetOutputVolume(int volume) override;
     virtual void EnableInput(bool enable) override;
     virtual void EnableOutput(bool enable) override;

@@ -7,6 +7,7 @@
 #include <memory>
 #include <atomic>
 #include <mutex>
+#include <expected>
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
@@ -116,11 +117,12 @@ public:
     // 翻转控制函数
     virtual bool SetHMirror(bool enabled) override;
     virtual bool SetVFlip(bool enabled) override;
-    virtual std::string Explain(const std::string& question);
+    virtual std::expected<std::string, std::string> Explain(const std::string& question) override;
 
     // Configured standby mode (persisted face_recognition_en_), used by the
     // watcher status-bar mode indicator. Stable across device state.
     bool IsFaceRecognitionEnabled() const { return face_recognition_en_.load(); }
+    bool IsFaceModelAvailable() const { return face_model_available_.load(); }
 
     // Wake-window guard: when true, sscma_client drops incoming event frames
     // (type:1) before cJSON parsing, so the ~8KB-per-frame parse tree cannot
@@ -248,6 +250,10 @@ private:
     // this flag whenever it reconfigures the sensor, so a stale warm flag can never
     // drive a single-shot against a mismatched sensor/mode.
     std::atomic<bool> himax_face_warm_{false};
+
+    // WE2 capability: whether the loaded Himax firmware supports face recognition (AT+FACE).
+    bool ProbeFaceModelAvailable();
+    std::atomic<bool> face_model_available_{false};
 };
 
 #endif // ESP32_CAMERA_H

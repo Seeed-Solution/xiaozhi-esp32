@@ -4,12 +4,13 @@
 
 #include "application.h"
 #include "board.h"
-#include "esp_video.h"
+#include "d1001_camera.h"
 #include "mcp_server.h"
 #include "settings.h"
 
 #include <cJSON.h>
 #include <esp_log.h>
+#include <esp_partition.h>
 #include <esp_timer.h>
 #include <mbedtls/base64.h>
 
@@ -35,11 +36,48 @@ std::string TruncateUtf8(const std::string& s, size_t max_bytes) {
 }
 }
 
-FaceService::FaceService(EspVideo* camera) : camera_(camera) {}
+FaceService::FaceService(D1001Camera* camera) : camera_(camera) {}
+
+bool FaceService::CheckModelAvailable() {
+    const esp_partition_t* part = esp_partition_find_first(
+        ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "human_face_det");
+    if (part == nullptr) {
+        ESP_LOGW(TAG, "human_face_det partition not found in partition table");
+        return false;
+    }
+    if (part->size < 4096) {
+        ESP_LOGW(TAG, "human_face_det partition size %u bytes is invalid", (unsigned)part->size);
+        return false;
+    }
+    char magic[5] = {0};
+    esp_err_t err = esp_partition_read(part, 0, magic, 4);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "failed to read human_face_det partition header: %s", esp_err_to_name(err));
+        return false;
+    }
+    if (strcmp(magic, "EDL1") != 0 && strcmp(magic, "PDL1") != 0 &&
+        strcmp(magic, "EDL2") != 0 && strcmp(magic, "PDL2") != 0) {
+        ESP_LOGW(TAG,
+                 "human_face_det partition contains no valid esp-dl model (magic: '%c%c%c%c')",
+                 (magic[0] >= 32 && magic[0] < 127) ? magic[0] : '?',
+                 (magic[1] >= 32 && magic[1] < 127) ? magic[1] : '?',
+                 (magic[2] >= 32 && magic[2] < 127) ? magic[2] : '?',
+                 (magic[3] >= 32 && magic[3] < 127) ? magic[3] : '?');
+        return false;
+    }
+    return true;
+}
 
 void FaceService::LoadConfig() {
     Settings settings("face", false);
-    mode_ = settings.GetInt("mode", 0);
+    int saved_mode = settings.GetInt("mode", 0);
+    if (!model_available_ && saved_mode > 0) {
+        ESP_LOGW(TAG, "face model missing in flash, falling back saved mode %d -> %d (Off)",
+                 saved_mode, kModeOff);
+        mode_ = kModeOff;
+    } else {
+        mode_ = saved_mode;
+    }
     interval_s_ = settings.GetInt("interval_s", 5);
     threshold_ = settings.GetInt("threshold", 60);
     duration_s_ = settings.GetInt("duration_s", 2);
@@ -53,6 +91,9 @@ void FaceService::LoadConfig() {
 }
 
 void FaceService::Start() {
+    model_available_ = CheckModelAvailable();
+    ESP_LOGI(TAG, "face detection model status: %s",
+             model_available_ ? "available" : "NOT found (fallback to safe mode)");
     LoadConfig();
     RegisterMcpTools();
     xTaskCreate(
@@ -61,8 +102,9 @@ void FaceService::Start() {
             vTaskDelete(nullptr);
         },
         "face_watch", 8192, this, 2, &task_);
-    ESP_LOGI(TAG, "started (mode=%d, endpoint %s)", mode_.load(),
-             endpoint_.empty() ? "unset" : "set");
+    ESP_LOGI(TAG, "started (mode=%d, endpoint %s, model %s)", mode_.load(),
+             endpoint_.empty() ? "unset" : "set",
+             model_available_ ? "ok" : "missing");
 }
 
 bool FaceService::RecognizeOnce(std::vector<FaceHit>& hits, std::string* error) {
@@ -119,7 +161,8 @@ bool FaceService::RecognizeOnce(std::vector<FaceHit>& hits, std::string* error) 
         http->Write(reinterpret_cast<const char*>(jpeg.data()), jpeg.size());
     }
     http->Write("", 0);
-    int status = http->GetStatusCode();
+    auto status_res = http->GetStatusCode();
+    int status = status_res.value_or(0);
     std::string body = http->ReadAll();
     http->Close();
     if (status != 200) {
@@ -196,11 +239,16 @@ bool FaceService::AnyQualifiedHit(const std::vector<FaceHit>& hits, std::string*
 }
 
 bool FaceService::DetectFaceLocal() {
-    if (camera_ == nullptr) {
+    if (!model_available_ || camera_ == nullptr) {
         return false;
     }
     if (detector_ == nullptr) {
         detector_ = new HumanFaceDetect();
+        if (detector_ == nullptr) {
+            ESP_LOGE(TAG, "failed to instantiate HumanFaceDetect");
+            model_available_ = false;
+            return false;
+        }
     }
     // On ESP32-P4 the MSR stage reports scores around 0.06-0.09 for a large
     // frontal face (roughly 10x below the model's documented calibration),
@@ -211,7 +259,7 @@ bool FaceService::DetectFaceLocal() {
     detector_->set_score_thr(det_thr0_.load() / 100.0f, 0);
     detector_->set_score_thr(det_thr1_.load() / 100.0f, 1);
     std::lock_guard<std::recursive_mutex> capture_lock(camera_->capture_mutex());
-    EspVideo::RawFrame frame;
+    D1001Camera::RawFrame frame;
     if (!camera_->CaptureRaw(frame)) {
         return false;
     }
@@ -303,7 +351,7 @@ void FaceService::WatchLoop() {
             state = DetectState::kIdle;
             continue;
         }
-        if (mode == 2) {
+        if (mode == 2 || mode == 3) {
             std::lock_guard<std::mutex> lock(mutex_);
             if (endpoint_.empty()) {
                 continue;
@@ -332,14 +380,52 @@ void FaceService::WatchLoop() {
         if (face_present) {
             if (mode == 1) {
                 hit = true;
-            } else {
+                names = "有人";
+            } else if (mode == 2) {
+                // 智能问候：熟人叫名字主动问候，陌生人也唤醒打招呼
                 std::vector<FaceHit> hits;
                 std::string error;
                 if (RecognizeOnce(hits, &error)) {
                     names.clear();
-                    hit = AnyQualifiedHit(hits, &names);
+                    bool has_known = false;
+                    for (const auto& h : hits) {
+                        if (h.score >= threshold_.load() && h.name != "unknown") {
+                            if (has_known) names += ", ";
+                            names += h.name;
+                            has_known = true;
+                        }
+                    }
+                    if (has_known) {
+                        hit = true;
+                    } else if (!hits.empty()) {
+                        names = "朋友";
+                        hit = true;
+                    }
                 } else {
                     ESP_LOGD(TAG, "recognize failed: %s", error.c_str());
+                }
+            } else if (mode == 3) {
+                // 哨兵模式：熟人免打扰，陌生人警戒
+                std::vector<FaceHit> hits;
+                std::string error;
+                if (RecognizeOnce(hits, &error)) {
+                    bool has_known = false;
+                    for (const auto& h : hits) {
+                        if (h.score >= threshold_.load() && h.name != "unknown") {
+                            has_known = true;
+                            break;
+                        }
+                    }
+                    if (has_known) {
+                        hit = false;
+                        ESP_LOGD(TAG, "sentry mode: familiar face detected, dnd silent");
+                    } else {
+                        names = "陌生人";
+                        hit = true;
+                        ESP_LOGI(TAG, "sentry mode: stranger detected, alerting!");
+                    }
+                } else {
+                    ESP_LOGD(TAG, "sentry recognize failed: %s", error.c_str());
                 }
             }
         }
@@ -385,7 +471,11 @@ std::string FaceService::GetEndpoint() {
 
 void FaceService::SetModeAndEndpoint(int mode, const std::string& endpoint) {
     Settings settings("face", true);
-    if (mode >= 0 && mode <= 2) {
+    if (mode >= 0 && mode <= 3) {
+        if (!model_available_ && mode > 0) {
+            ESP_LOGW(TAG, "cannot set mode %d: face detection model missing in flash, falling back to Off", mode);
+            mode = kModeOff;
+        }
         settings.SetInt("mode", mode);
         mode_ = mode;
     }
@@ -398,7 +488,14 @@ void FaceService::SetModeAndEndpoint(int mode, const std::string& endpoint) {
 }
 
 int FaceService::ToggleMode() {
-    int next = (mode_.load() + 1) % 3;
+    if (!model_available_) {
+        ESP_LOGW(TAG, "cannot toggle mode: face detection model missing in flash");
+        Settings settings("face", true);
+        settings.SetInt("mode", kModeOff);
+        mode_ = kModeOff;
+        return kModeOff;
+    }
+    int next = (mode_.load() + 1) % 4;
     Settings settings("face", true);
     settings.SetInt("mode", next);
     mode_ = next;
@@ -409,6 +506,7 @@ int FaceService::ToggleMode() {
 std::string FaceService::StatusJson() {
     std::lock_guard<std::mutex> lock(mutex_);
     return "{\"mode\":" + std::to_string(mode_.load()) +
+           ",\"model_available\":" + (model_available_ ? "true" : "false") +
            ",\"endpoint\":\"" + endpoint_ + "\"" +
            ",\"interval_s\":" + std::to_string(interval_s_.load()) +
            ",\"threshold\":" + std::to_string(threshold_.load()) +
@@ -429,15 +527,22 @@ bool FaceService::ApplyConfigJson(const std::string& body, std::string* error) {
         return false;
     }
     Settings settings("face", true);
+    bool mode_rejected = false;
     auto set_int = [&](const char* key, std::atomic<int>& target, int lo, int hi) {
         cJSON* item = cJSON_GetObjectItem(root, key);
         if (cJSON_IsNumber(item)) {
             int value = std::max(lo, std::min(hi, item->valueint));
+            if (strcmp(key, "mode") == 0 && value > 0 && !model_available_.load()) {
+                ESP_LOGW(TAG, "ApplyConfig: mode %d rejected (face model missing in flash)", value);
+                value = kModeOff;
+                mode_rejected = true;
+                if (error) *error = "face model not installed in flash; mode cannot be enabled";
+            }
             settings.SetInt(key, value);
             target = value;
         }
     };
-    set_int("mode", mode_, 0, 2);
+    set_int("mode", mode_, 0, 3);
     set_int("interval_s", interval_s_, 1, 3600);
     set_int("threshold", threshold_, 0, 100);
     set_int("duration_s", duration_s_, 0, 60);
@@ -453,7 +558,7 @@ bool FaceService::ApplyConfigJson(const std::string& body, std::string* error) {
         endpoint_ = endpoint->valuestring;
     }
     cJSON_Delete(root);
-    return true;
+    return !mode_rejected;
 }
 
 void FaceService::RegisterMcpTools() {
@@ -482,7 +587,7 @@ void FaceService::RegisterMcpTools() {
 
     mcp_server.AddTool(
         "self.face.param_get",
-        "获取人脸识别的当前配置：mode(0关/1本地检测到人脸即唤醒/2检测后送识别、认识的人才唤醒)、interval_s 采集间隔、"
+        "获取人脸识别的当前配置：mode(0不感知/1人形感知:有人即唤醒/2智能问候:熟人叫名字/3哨兵模式:熟人免打扰陌生人警戒)、interval_s 采集间隔、"
         "threshold 置信度阈值(0-100)、duration_s 持续确认秒数、cooldown_s 冷却秒数、"
         "known_only(1=只有已知人脸才唤醒)。",
         PropertyList(),
@@ -491,10 +596,10 @@ void FaceService::RegisterMcpTools() {
     mcp_server.AddTool(
         "self.face.param_set",
         "配置人脸识别参数。用户想开启/关闭看到人自动打招呼、调整灵敏度或频率时使用。\n"
-        "参数均可选，-1 表示保持不变：mode(0关/1检测唤醒/2识别唤醒)、interval_s、"
+        "参数均可选，-1 表示保持不变：mode(0不感知/1人形感知/2智能问候/3哨兵模式)、interval_s、"
         "threshold、duration_s、cooldown_s、known_only。",
         PropertyList({
-            Property("mode", kPropertyTypeInteger, -1, -1, 2),
+            Property("mode", kPropertyTypeInteger, -1, -1, 3),
             Property("interval_s", kPropertyTypeInteger, -1, -1, 3600),
             Property("threshold", kPropertyTypeInteger, -1, -1, 100),
             Property("duration_s", kPropertyTypeInteger, -1, -1, 60),
@@ -506,6 +611,10 @@ void FaceService::RegisterMcpTools() {
             auto apply = [&](const char* key, std::atomic<int>& target) {
                 int value = properties[key].value<int>();
                 if (value != -1) {
+                    if (strcmp(key, "mode") == 0 && value > 0 && !model_available_) {
+                        ESP_LOGW(TAG, "param_set: mode %d requested but face model missing in flash", value);
+                        value = kModeOff;
+                    }
                     settings.SetInt(key, value);
                     target = value;
                 }

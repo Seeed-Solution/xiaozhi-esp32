@@ -54,7 +54,16 @@ static bool __himax_keepalive_check(sscma_client_handle_t client)
 
 SscmaCamera* SscmaCamera::instance_ = nullptr;
 
+// Added to sscma_client by Seeed-Studio/SenseCAP-Watcher-Firmware#70. Weak so
+// the board still links against releases without it; the call takes effect
+// once a component release that carries it is resolved.
+extern "C" void sscma_client_set_drop_events(sscma_client_handle_t client, bool drop)
+    __attribute__((weak));
+
 void SscmaCamera::SetDropEvents(bool drop) {
+    if (sscma_client_set_drop_events == nullptr) {
+        return;
+    }
     if (instance_ != nullptr && instance_->sscma_client_handle_ != nullptr) {
         sscma_client_set_drop_events(instance_->sscma_client_handle_, drop);
         ESP_LOGI(TAG, "sscma drop_events=%d", drop ? 1 : 0);
@@ -540,6 +549,7 @@ SscmaCamera::SscmaCamera(esp_io_expander_handle_t io_exp_handle) {
     }
 
     ESP_LOGI(TAG, "initialize mcp tools");
+    face_model_available_ = ProbeFaceModelAvailable();
     InitializeMcpTools();
     InitializeFaceMcpTools();
 
@@ -554,6 +564,15 @@ SscmaCamera::SscmaCamera(esp_io_expander_handle_t io_exp_handle) {
         bool watchdog_abort_sent = false;
         const int64_t kVoiceBusyTimeoutUs = 60 * 1000000LL;  // 60s
         const int64_t kVoiceBusyForceIdleUs = 70 * 1000000LL;  // 70s: force idle if abort didn't help
+        // Listening-only silence timeout: no speech after a follow-up prompt → leave listening
+        const int64_t kListeningSilenceTimeoutUs = 8 * 1000000LL;  // 8s
+        int64_t listening_since = 0;
+        // Set while a main-task check is queued or the close was already requested;
+        // cleared on the next state change. Prevents a second toggle that would
+        // start a new chat once the device is back in idle.
+        std::atomic<bool> listening_check_pending{false};
+        // Set by the main-task check when it saw speech or pending playback
+        std::atomic<bool> listening_active{false};
 
         while (true)
         {
@@ -629,6 +648,34 @@ SscmaCamera::SscmaCamera(esp_io_expander_handle_t io_exp_handle) {
                     voice_busy_since = 0;
                     watchdog_abort_sent = false;
                 }
+                listening_since = (dev_state == kDeviceStateListening) ? esp_timer_get_time() : 0;
+                listening_check_pending = false;
+                listening_active = false;
+            }
+            // Listening silence timeout. The timer only runs while the playback queue
+            // is drained (capture not yet started otherwise); the speech state is read
+            // and the close decided in the main task, not from this task.
+            if (listening_since > 0 && !listening_check_pending) {
+                auto& app = Application::GetInstance();
+                int64_t now = esp_timer_get_time();
+                if (listening_active.exchange(false) || !app.GetAudioService().IsPlaybackIdle()) {
+                    listening_since = now;
+                } else if (now - listening_since > kListeningSilenceTimeoutUs) {
+                    listening_check_pending = true;
+                    app.Schedule([&app, &listening_check_pending, &listening_active]() {
+                        auto& audio = app.GetAudioService();
+                        if (app.GetDeviceState() != kDeviceStateListening) {
+                            listening_check_pending = false;
+                        } else if (audio.IsVoiceDetected() || !audio.IsPlaybackIdle()) {
+                            listening_active = true;
+                            listening_check_pending = false;
+                        } else {
+                            // Stays pending until the state changes: one close request per listening turn
+                            ESP_LOGW(TAG, "Listening silence timeout (>8s without speech), closing session");
+                            app.ToggleChatState();
+                        }
+                    });
+                }
             }
             if (voice_busy_since > 0) {
                 int64_t elapsed = esp_timer_get_time() - voice_busy_since;
@@ -684,7 +731,7 @@ SscmaCamera::SscmaCamera(esp_io_expander_handle_t io_exp_handle) {
 
             // Cut4 test: mode 2/3 face recognition re-enabled to validate 263
             // watchdog / PHY crash after PSRAM budget cuts.
-            bool want_face_mode = !is_voice_busy && this_->face_recognition_en_.load();
+            bool want_face_mode = !is_voice_busy && this_->face_model_available_.load() && this_->face_recognition_en_.load();
 
             // Check if object detection mode should be active
             bool want_object_mode = this_->inference_en.load() && is_idle && !want_face_mode;
@@ -726,7 +773,13 @@ SscmaCamera::SscmaCamera(esp_io_expander_handle_t io_exp_handle) {
                             ret = sscma_client_invoke(this_->sscma_client_handle_, -1, false, false);
                         }
                         if (ret != ESP_OK) {
-                            ESP_LOGE(TAG, "Failed to start face inference: %d", ret);
+                            ESP_LOGE(TAG, "Failed to start face inference: %d; falling back to object detection", ret);
+                            this_->SendFaceModeCommand(false);
+                            this_->face_recognition_en_ = false;
+                            is_face_mode = false;
+                            this_->camera_mode_ = SscmaCamera::MODE_OBJECT_DETECT;
+                            this_->inference_en.store(1);
+                            face_rec.SetEnabled(false);
                         } else {
                             ESP_LOGI(TAG, "Face inference started");
                             // Face mode is actually running now — record the
@@ -735,6 +788,13 @@ SscmaCamera::SscmaCamera(esp_io_expander_handle_t io_exp_handle) {
                                 face_rec.IsFamiliarMode() ? SscmaCamera::VISION_FACE_DND
                                                           : SscmaCamera::VISION_FACE);
                         }
+                    } else {
+                        ESP_LOGE(TAG, "Failed to start face mode on WE2; falling back to object detection");
+                        this_->face_recognition_en_ = false;
+                        is_face_mode = false;
+                        this_->camera_mode_ = SscmaCamera::MODE_OBJECT_DETECT;
+                        this_->inference_en.store(1);
+                        face_rec.SetEnabled(false);
                     }
                 }
             } else if (is_face_mode) {
@@ -827,6 +887,37 @@ SscmaCamera::~SscmaCamera() {
     }
 }
 
+bool SscmaCamera::ProbeFaceModelAvailable() {
+    himax_face_warm_.store(false);
+
+    bool ok = false;
+    for (int retry = 0; retry < 3; ++retry) {
+        sscma_client_reply_t reply = {0};
+        char cmd[32];
+        snprintf(cmd, sizeof(cmd), "AT+FACE=0\r\n");
+
+        esp_err_t ret = ESP_FAIL;
+        {
+            std::lock_guard<std::mutex> lock(sscma_mutex_);
+            ret = sscma_client_request(sscma_client_handle_, cmd, &reply, true, pdMS_TO_TICKS(500));
+        }
+        if (ret == ESP_OK && reply.payload != nullptr) {
+            cJSON* code = cJSON_GetObjectItem(reply.payload, "code");
+            if (code != nullptr && cJSON_IsNumber(code) && code->valueint == 0) {
+                ok = true;
+            }
+            sscma_client_reply_clear(&reply);
+        }
+        if (ok) {
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    ESP_LOGI(TAG, "Himax WE2 face model probe: %s",
+             ok ? "AVAILABLE" : "NOT SUPPORTED (fallback to object detection)");
+    return ok;
+}
+
 bool SscmaCamera::SendFaceModeCommand(bool enable) {
     // Any explicit AT+FACE mode change (main loop, SetCameraMode, etc.) puts
     // Himax into a state the single-shot warm path can no longer assume.
@@ -843,12 +934,17 @@ bool SscmaCamera::SendFaceModeCommand(bool enable) {
         std::lock_guard<std::mutex> lock(sscma_mutex_);
         ret = sscma_client_request(sscma_client_handle_, cmd, &reply, true, pdMS_TO_TICKS(2000));
     }
-    if (reply.payload != NULL) {
+    bool success = false;
+    if (ret == ESP_OK && reply.payload != nullptr) {
+        cJSON* code = cJSON_GetObjectItem(reply.payload, "code");
+        if (code != nullptr && cJSON_IsNumber(code) && code->valueint == 0) {
+            success = true;
+        }
         sscma_client_reply_clear(&reply);
     }
 
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to set face mode: %d", ret);
+    if (!success) {
+        ESP_LOGE(TAG, "Failed or rejected to set face mode %d (ret=%d)", enable ? 1 : 0, ret);
         return false;
     }
 
@@ -962,11 +1058,16 @@ bool SscmaCamera::BenchSingleShotFaceEmbedding(float* out_embedding,
                 esp_err_t ret = sscma_client_request(sscma_client_handle_, cmd,
                                                      &reply, true,
                                                      pdMS_TO_TICKS(2000));
-                if (reply.payload != NULL) {
+                bool at_face_ok = false;
+                if (ret == ESP_OK && reply.payload != NULL) {
+                    cJSON* code = cJSON_GetObjectItem(reply.payload, "code");
+                    if (code != nullptr && cJSON_IsNumber(code) && code->valueint == 0) {
+                        at_face_ok = true;
+                    }
                     sscma_client_reply_clear(&reply);
                 }
-                if (ret != ESP_OK) {
-                    ESP_LOGE(TAG, "[BENCH] AT+FACE=1 failed: %d", ret);
+                if (!at_face_ok) {
+                    ESP_LOGE(TAG, "[BENCH] AT+FACE=1 failed or rejected (ret=%d)", ret);
                     himax_face_warm_.store(false);
                     single_shot_want_image_.store(false);
                     single_shot_pending_.store(false);
@@ -1137,7 +1238,7 @@ void SscmaCamera::InitializeMcpTools() {
 
     auto& mcp_server = McpServer::GetInstance();
     // 设置/查询模型参数配置（不带参数=查询，与 self.vision.mode 同款模式）
-    mcp_server.AddTool("self.model.param_set",
+    mcp_server.AddUserOnlyTool("self.model.param_set",
         "配置或查询视觉模型检测参数。不带任何参数调用=查询当前配置。\n"
         "参数(均为可选，未提供的保持不变)：\n"
         "  `threshold`: 置信度阈值 (0-100)。提高可减少误报，但可能漏检；\n"
@@ -1153,53 +1254,33 @@ void SscmaCamera::InitializeMcpTools() {
         }),
         [this](const PropertyList& properties) -> ReturnValue {
             Settings settings("model", true);
-            try {
-                const Property& threshold_prop = properties["threshold"];
-                int threshold = threshold_prop.value<int>();
-                if (threshold != -1) {
-                    settings.SetInt("threshold", threshold);
-                    this->detect_threshold = threshold;
-                    ESP_LOGI(TAG, "Set detection threshold to %d", threshold);
-                }
-            } catch (const std::runtime_error&) {
-                // threshold parameter not provided, skip
-            }
-            
-            try {
-                const Property& interval_prop = properties["interval"];
-                int interval = interval_prop.value<int>();
-                if (interval != -1) {
-                    settings.SetInt("interval", interval);
-                    this->detect_invoke_interval_sec = interval;
-                    FaceRecognition::GetInstance().SetCooldownInterval(interval);
-                    ESP_LOGI(TAG, "Set detection interval to %d", interval);
-                }
-            } catch (const std::runtime_error&) {
-                // interval parameter not provided, skip
+            int threshold = properties["threshold"].value<int>();
+            if (threshold != -1) {
+                settings.SetInt("threshold", threshold);
+                this->detect_threshold = threshold;
+                ESP_LOGI(TAG, "Set detection threshold to %d", threshold);
             }
 
-            try {
-                const Property& duration_prop = properties["duration"];
-                int duration = duration_prop.value<int>();
-                if (duration != -1) {
-                    settings.SetInt("duration", duration);
-                    this->detect_duration_sec = duration;
-                    FaceRecognition::GetInstance().SetValidationDuration(duration);
-                }
-            } catch (const std::runtime_error&) {
-                // duration parameter not provided, skip
+            int interval = properties["interval"].value<int>();
+            if (interval != -1) {
+                settings.SetInt("interval", interval);
+                this->detect_invoke_interval_sec = interval;
+                FaceRecognition::GetInstance().SetCooldownInterval(interval);
+                ESP_LOGI(TAG, "Set detection interval to %d", interval);
             }
-            
-            try {
-                const Property& target_prop = properties["target"];
-                int target = target_prop.value<int>();
-                if (target != -1) {
-                    settings.SetInt("target", target);
-                    this->detect_target = target;
-                    ESP_LOGI(TAG, "Set detection target to %d", target);
-                }
-            } catch (const std::runtime_error&) {
-                // target_type parameter not provided, skip
+
+            int duration = properties["duration"].value<int>();
+            if (duration != -1) {
+                settings.SetInt("duration", duration);
+                this->detect_duration_sec = duration;
+                FaceRecognition::GetInstance().SetValidationDuration(duration);
+            }
+
+            int target = properties["target"].value<int>();
+            if (target != -1) {
+                settings.SetInt("target", target);
+                this->detect_target = target;
+                ESP_LOGI(TAG, "Set detection target to %d", target);
             }
 
             // Always echo the resulting config — this is also the query path
@@ -1223,7 +1304,7 @@ void SscmaCamera::InitializeMcpTools() {
     // Unified proactive-wake switch: one tool covering all four mutually
     // exclusive modes (replaces the old self.model.enable / self.face.enable /
     // self.face.familiar_mode trio).
-    mcp_server.AddTool("self.vision.mode",
+    mcp_server.AddUserOnlyTool("self.vision.mode",
         "设置或查询摄像头主动唤醒模式（四种互斥；不带 mode 参数=查询）。\n"
         "  0=关闭  1=人脸检测（只判断有没有人，不识别身份）\n"
         "  2=人脸识别（熟人报名字，陌生人报 person detected）  3=熟人免打扰（仅陌生人唤醒）\n"
@@ -1322,7 +1403,7 @@ void SscmaCamera::MarshalPreviewFrame(const uint8_t* rgb565, uint16_t w, uint16_
     }
     memcpy(data, rgb565, image_size);
     Application::GetInstance().Schedule([data, image_size, w, h, stride]() {
-        auto display = dynamic_cast<LvglDisplay*>(Board::GetInstance().GetDisplay());
+        auto display = static_cast<LvglDisplay*>(Board::GetInstance().GetDisplay());
         if (display == nullptr) {
             heap_caps_free(data);  // no display: avoid leaking the copy
             return;
@@ -1491,18 +1572,18 @@ bool SscmaCamera::SetVFlip(bool enabled) {
  * @note 函数会等待之前的编码线程完成后再开始新的处理
  * @warning 如果摄像头缓冲区为空或网络连接失败，将返回错误信息
  */
-std::string SscmaCamera::Explain(const std::string& question) {
+std::expected<std::string, std::string> SscmaCamera::Explain(const std::string& question) {
     if (explain_url_.empty()) {
-        return "{\"success\": false, \"message\": \"Image explain URL or token is not set\"}";
+        return std::unexpected("Image explain URL or token is not set");
     }
 
     auto network = Board::GetInstance().GetNetwork();
     if (!network) {
-        return "{\"success\": false, \"message\": \"Network not available\"}";
+        return std::unexpected("Network not available");
     }
     auto http = network->CreateHttp(3);
     if (!http) {
-        return "{\"success\": false, \"message\": \"Failed to create HTTP client\"}";
+        return std::unexpected("Failed to create HTTP client");
     }
     // 构造multipart/form-data请求体
     std::string boundary = "----ESP32_CAMERA_BOUNDARY";
@@ -1535,7 +1616,7 @@ std::string SscmaCamera::Explain(const std::string& question) {
     http->SetHeader("Transfer-Encoding", "chunked");
     if (!http->Open("POST", explain_url_)) {
         ESP_LOGE(TAG, "Failed to connect to explain URL");
-        return "{\"success\": false, \"message\": \"Failed to connect to explain URL\"}";
+        return std::unexpected("Failed to connect to explain URL");
     }
     
     // 第一块：question字段
@@ -1553,9 +1634,10 @@ std::string SscmaCamera::Explain(const std::string& question) {
     // 结束块
     http->Write("", 0);
 
-    if (http->GetStatusCode() != 200) {
-        ESP_LOGE(TAG, "Failed to upload photo, status code: %d", http->GetStatusCode());
-        return "{\"success\": false, \"message\": \"Failed to upload photo\"}";
+    int status = http->GetStatusCode().value_or(-1);
+    if (status != 200) {
+        ESP_LOGE(TAG, "Failed to upload photo, status code: %d", status);
+        return std::unexpected("Failed to upload photo");
     }
 
     std::string result = http->ReadAll();
@@ -1636,7 +1718,7 @@ int SscmaCamera::RemoteRecognize(const std::string& base_url, const std::string&
         free(json_str);
         return -3;
     }
-    int status_code = http->GetStatusCode();
+    int status_code = http->GetStatusCode().value_or(-1);
     if (status_code != 200) {
         ESP_LOGE(TAG, "RemoteRecognize: HTTP %d", status_code);
         heap_caps_free(base64_buf);
@@ -1711,7 +1793,14 @@ void SscmaCamera::SetVisionWakeMode(int mode) {
         ESP_LOGW(TAG, "Invalid vision wake mode %d, ignoring", mode);
         return;
     }
-    // Cut4 test: mode 2/3 face recognition re-enabled (clamp removed).
+    // Zero-crash Fallback: if face model is not available on Himax WE2,
+    // downgrade face recognition modes (VISION_FACE / VISION_FACE_DND)
+    // to object detection (VISION_OBJECT).
+    if (!face_model_available_.load() && (mode == VISION_FACE || mode == VISION_FACE_DND)) {
+        ESP_LOGW(TAG, "Face recognition mode %d requested but WE2 has only object detection; falling back to VISION_OBJECT", mode);
+        mode = VISION_OBJECT;
+    }
+
     const bool want_inference = (mode == VISION_OBJECT);
     const bool want_face      = (mode == VISION_FACE || mode == VISION_FACE_DND);
     const bool want_dnd       = (mode == VISION_FACE_DND);
@@ -1758,7 +1847,14 @@ void SscmaCamera::InitializeFaceMcpTools() {
 
     // Load face recognition settings
     Settings settings("face", false);
-    face_recognition_en_ = settings.GetInt("enable", 0);
+    if (!face_model_available_.load()) {
+        if (settings.GetInt("enable", 0) != 0) {
+            ESP_LOGW(TAG, "Face model not supported on WE2, demoting face enable to 0 in memory (NVS unchanged)");
+        }
+        face_recognition_en_ = false;
+    } else {
+        face_recognition_en_ = settings.GetInt("enable", 0);
+    }
     // Default 0.40 (was 0.60): the local DB stores server-provisioned embeddings
     // computed from enrollment photos (simulator domain), while greeting matches
     // them against live device-NPU captures — cross-domain cosine peaks ~0.5 for
@@ -1776,7 +1872,7 @@ void SscmaCamera::InitializeFaceMcpTools() {
     // face-recognition mode (mode 2/3) survives reboot.
 
     // Tool: List all faces
-    mcp_server.AddTool("self.face.list",
+    mcp_server.AddUserOnlyTool("self.face.list",
         "列出本地数据库中所有已录入的人脸。\n"
         "使用场景：当用户问'有哪些人脸'、'你认识谁'时调用。\n"
         "返回：已录入人脸的名称列表",
@@ -1797,7 +1893,7 @@ void SscmaCamera::InitializeFaceMcpTools() {
     // Tool: query the current conversation speaker (for permission-gated commands).
     // State is owned board-locally by FaceRecognition; the camera task freezes it
     // at conversation start and clears it at conversation end.
-    mcp_server.AddTool("self.conversation.speaker",
+    mcp_server.AddUserOnlyTool("self.conversation.speaker",
         "返回当前对话的说话人身份（基于人脸识别）。仅用于闲聊类问题：用户问"
         "「你知道在跟谁说话吗」时调用。\n"
         "禁止：不要在出库/入库/移库等任何仓库操作前调用本工具——那些操作的身份"
@@ -1833,7 +1929,7 @@ void SscmaCamera::InitializeFaceMcpTools() {
     // IdentifyOnce()/identify_op_mutex_ with the backend pull, so the two never
     // race a frame (one gets kBusy). allow_preview=true: runs on the main loop,
     // where SetPreviewImage is safe, so the user sees their photo.
-    mcp_server.AddTool("self.face.identify",
+    mcp_server.AddUserOnlyTool("self.face.identify",
         "现场拍一张照做人脸识别，仅用于回答「你是谁」这类问题（体验用途，不用于任何鉴权）。\n"
         "使用场景：仅当用户明确问「你能认出我吗 / 我是谁 / 看看这是谁」时调用。\n"
         "禁止：不要在出库/入库/移库等任何仓库操作前调用本工具做身份确认——那些操作"

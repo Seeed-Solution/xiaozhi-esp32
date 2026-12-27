@@ -3,6 +3,7 @@
 #include "assets/lang_config.h"
 #include "audio_codec.h"
 #include "board.h"
+#include "cjson_utils.h"
 #include "display.h"
 #include "mcp_server.h"
 #include "mqtt_protocol.h"
@@ -11,17 +12,17 @@
 #include "text_glyph_payload.h"
 #include "websocket_protocol.h"
 
-#include <algorithm>
-#include <arpa/inet.h>
-#include <cJSON.h>
-#include <cstring>
 #include <driver/gpio.h>
 #include <esp_log.h>
-#include <esp_wifi.h>
+#include <arpa/inet.h>
+#include <cJSON.h>
+#include <algorithm>
+#include <cstring>
+#include <limits>
 
 #define TAG "Application"
 
-Application::Application() {
+Application::Application() : notify_player_(audio_service_) {
     event_group_ = xEventGroupCreate();
 
 #if CONFIG_USE_DEVICE_AEC && CONFIG_USE_SERVER_AEC
@@ -48,9 +49,14 @@ Application::Application() {
 }
 
 Application::~Application() {
+    notify_player_.Stop();
     if (clock_timer_handle_ != nullptr) {
         esp_timer_stop(clock_timer_handle_);
         esp_timer_delete(clock_timer_handle_);
+    }
+    if (startup_wake_word_hint_timer_ != nullptr) {
+        esp_timer_stop(startup_wake_word_hint_timer_);
+        esp_timer_delete(startup_wake_word_hint_timer_);
     }
     vEventGroupDelete(event_group_);
 }
@@ -71,6 +77,8 @@ void Application::Initialize() {
     auto codec = board.GetAudioCodec();
     audio_service_.Initialize(codec);
     audio_service_.Start();
+    ESP_LOGI(TAG, "After board/audio init");
+    SystemInfo::PrintHeapStats();
 
     AudioServiceCallbacks callbacks;
     callbacks.on_send_queue_available = [this]() {
@@ -84,6 +92,9 @@ void Application::Initialize() {
     };
     callbacks.on_playback_drained = [this]() {
         xEventGroupSetBits(event_group_, MAIN_EVENT_PLAYBACK_DRAINED);
+    };
+    callbacks.on_playback_progress = [this](uint32_t playback_id, uint32_t media_position_ms) {
+        notify_player_.OnPlaybackProgress(playback_id, media_position_ms);
     };
     audio_service_.SetCallbacks(callbacks);
 
@@ -176,12 +187,15 @@ void Application::Run() {
         MAIN_EVENT_VAD_CHANGE | MAIN_EVENT_CLOCK_TICK | MAIN_EVENT_ERROR |
         MAIN_EVENT_NETWORK_CONNECTED | MAIN_EVENT_NETWORK_DISCONNECTED | MAIN_EVENT_TOGGLE_CHAT |
         MAIN_EVENT_START_LISTENING | MAIN_EVENT_STOP_LISTENING | MAIN_EVENT_ACTIVATION_DONE |
-        MAIN_EVENT_STATE_CHANGED | MAIN_EVENT_PLAYBACK_DRAINED;
+        MAIN_EVENT_STATE_CHANGED | MAIN_EVENT_PLAYBACK_DRAINED | MAIN_EVENT_STARTUP_HINT_TIMEOUT;
 
     while (true) {
         auto bits = xEventGroupWaitBits(event_group_, ALL_EVENTS, pdTRUE, pdFALSE, portMAX_DELAY);
 
         if (bits & MAIN_EVENT_ERROR) {
+            if (GetDeviceState() == kDeviceStateNotifying) {
+                StopNotification();
+            }
             SetDeviceState(kDeviceStateIdle);
             Alert(Lang::Strings::ERROR, last_error_message_.c_str(), "cancel",
                   Lang::Sounds::OGG_EXCLAMATION);
@@ -204,6 +218,9 @@ void Application::Run() {
         }
 
         if (bits & MAIN_EVENT_PLAYBACK_DRAINED) {
+            if (audio_service_.IsPlaybackIdle()) {
+                notify_player_.OnPlaybackDrained();
+            }
             // Deferred listening start (auto mode): the playback queue has
             // drained, so it is now safe to enable voice processing.
             if (pending_listening_start_ && GetDeviceState() == kDeviceStateListening &&
@@ -227,10 +244,6 @@ void Application::Run() {
 
         if (bits & MAIN_EVENT_SEND_AUDIO) {
             while (auto packet = audio_service_.PopPacketFromSendQueue()) {
-                if (udp_probe_active_ && GetDeviceState() == kDeviceStateListening &&
-                    audio_service_.IsVoiceDetected()) {
-                    listen_voice_packets_++;
-                }
                 if (protocol_ && !protocol_->SendAudio(std::move(packet))) {
                     // Drop the remaining packets. Leaving them in the queue would
                     // stall the Opus codec task (it waits for queue space), which in
@@ -258,14 +271,8 @@ void Application::Run() {
             std::unique_lock<std::mutex> lock(mutex_);
             auto tasks = std::move(main_tasks_);
             lock.unlock();
-            for (size_t i = 0; i < tasks.size(); i++) {
-                int64_t t0 = esp_timer_get_time();
-                tasks[i]();
-                int64_t dt = esp_timer_get_time() - t0;
-                if (dt > 500000) {  // > 500ms
-                    ESP_LOGW(TAG, "Schedule task %d/%d took %lldms (main loop blocked!)",
-                             (int)(i + 1), (int)tasks.size(), dt / 1000);
-                }
+            for (auto& task : tasks) {
+                task();
             }
         }
 
@@ -274,32 +281,17 @@ void Application::Run() {
             auto display = Board::GetInstance().GetDisplay();
             display->UpdateStatusBar();
 
-            // Speaking idle timeout: if no audio data for 8s while speaking, close session
-            if (GetDeviceState() == kDeviceStateSpeaking) {
-                int64_t last_audio = last_incoming_audio_time_.load();
-                if (last_audio > 0) {
-                    int64_t elapsed_us = esp_timer_get_time() - last_audio;
-                    if (elapsed_us > 8 * 1000000LL) {
-                        ESP_LOGW(TAG, "Speaking idle timeout: no audio data for %llds, closing session",
-                                 elapsed_us / 1000000LL);
-                        last_incoming_audio_time_.store(0);
-                        if (protocol_ && protocol_->IsAudioChannelOpened()) {
-                            protocol_->CloseAudioChannel();
-                        } else {
-                            SetDeviceState(kDeviceStateIdle);
-                        }
-                    }
-                }
-            }
-
             // Print debug info every 10 seconds
             if (clock_ticks_ % 10 == 0) {
                 SystemInfo::PrintHeapStats();
                 // SystemInfo::PrintTaskList();
                 // SystemInfo::PrintTaskCpuUsage(pdMS_TO_TICKS(1000));
             }
-
         }
+        if (bits & MAIN_EVENT_STARTUP_HINT_TIMEOUT) {
+            HideStartupWakeWordHint();
+        }
+        ShowStartupWakeWordHint();
     }
 }
 
@@ -333,6 +325,9 @@ void Application::HandleNetworkConnectedEvent() {
 void Application::HandleNetworkDisconnectedEvent() {
     // Close current conversation when network disconnected
     auto state = GetDeviceState();
+    if (state == kDeviceStateNotifying) {
+        StopNotification();
+    }
     if (state == kDeviceStateConnecting || state == kDeviceStateListening ||
         state == kDeviceStateSpeaking) {
         ESP_LOGI(TAG, "Closing audio channel due to network disconnection");
@@ -352,20 +347,32 @@ void Application::HandleActivationDoneEvent() {
 
     has_server_time_ = ota_->HasServerTime();
 
-    auto display = Board::GetInstance().GetDisplay();
-    std::string message = std::string(Lang::Strings::VERSION) + ota_->GetCurrentVersion();
-    display->ShowNotification(message.c_str());
-    display->SetChatMessage("system", "");
+    // Protocol start may have already raised MAIN_EVENT_ERROR. Do not replace
+    // that alert with the "ready" UI/sound — the main loop can process both
+    // events back-to-back because the activation task is lower priority.
+    const bool has_error = !last_error_message_.empty();
+    if (!startup_completed_) {
+        startup_completed_ = true;
+        pending_startup_wake_word_hint_ = !has_error;
+    }
+    if (!has_error) {
+        auto display = Board::GetInstance().GetDisplay();
+        std::string message = std::string(Lang::Strings::VERSION) + ota_->GetCurrentVersion();
+        display->ShowNotification(message.c_str());
+        display->SetChatMessage("system", "");
+    }
 
     // Release OTA object after activation is complete
     ota_.reset();
     auto& board = Board::GetInstance();
     board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
 
-    Schedule([this]() {
-        // Play the success sound to indicate the device is ready
-        audio_service_.PlaySound(Lang::Sounds::OGG_SUCCESS);
-    });
+    if (!has_error) {
+        Schedule([this]() {
+            // Play the success sound to indicate the device is ready
+            audio_service_.PlaySound(Lang::Sounds::OGG_SUCCESS);
+        });
+    }
 }
 
 void Application::ActivationTask() {
@@ -446,7 +453,7 @@ void Application::CheckAssetsVersion() {
 }
 
 void Application::CheckNewVersion() {
-    const int MAX_RETRY = 2;
+    const int MAX_RETRY = 10;
     int retry_count = 0;
     int retry_delay = 10;  // Initial retry delay in seconds
 
@@ -455,21 +462,21 @@ void Application::CheckNewVersion() {
         auto display = board.GetDisplay();
         display->SetStatus(Lang::Strings::CHECKING_NEW_VERSION);
 
-        esp_err_t err = ota_->CheckVersion();
-        if (err != ESP_OK) {
+        auto check = ota_->CheckVersion();
+        if (!check) {
             retry_count++;
             if (retry_count >= MAX_RETRY) {
                 ESP_LOGE(TAG, "Too many retries, exit version check");
                 return;
             }
 
-            char error_message[128];
+            const auto& err = check.error();
+            char error_message[160];
             int error_message_length =
-                snprintf(error_message, sizeof(error_message), "code=%d, url=%s", err,
-                         ota_->GetCheckVersionUrl().c_str());
+                snprintf(error_message, sizeof(error_message), "%s", err.ToString().c_str());
             if (error_message_length < 0 ||
                 error_message_length >= static_cast<int>(sizeof(error_message))) {
-                snprintf(error_message, sizeof(error_message), "code=%d", err);
+                snprintf(error_message, sizeof(error_message), "%s", err.Message());
             }
 
             char buffer[320];
@@ -478,7 +485,7 @@ void Application::CheckNewVersion() {
                          retry_delay, error_message);
             if (alert_message_length < 0 ||
                 alert_message_length >= static_cast<int>(sizeof(buffer))) {
-                snprintf(buffer, sizeof(buffer), "code=%d", err);
+                snprintf(buffer, sizeof(buffer), "%s", err.Message());
             }
             Alert(Lang::Strings::ERROR, buffer, "cloud_off", Lang::Sounds::OGG_EXCLAMATION);
 
@@ -535,52 +542,22 @@ void Application::CheckNewVersion() {
 }
 
 void Application::InitializeProtocol() {
-    auto display = Board::GetInstance().GetDisplay();
+    auto& board = Board::GetInstance();
+    auto display = board.GetDisplay();
+    auto codec = board.GetAudioCodec();
 
     display->SetStatus(Lang::Strings::LOADING_PROTOCOL);
 
-    bool prefer_websocket = false;
-#ifdef CONFIG_PREFER_WEBSOCKET_PROTOCOL
-    prefer_websocket = true;
-#endif
-    {
-        auto key = UplinkFallbackKey();
-        Settings settings("protocol", true);
-        // Low 16 bits: boots still to spend on WebSocket. High 16 bits: the
-        // penalty that produced them, doubled on each repeated failure.
-        int packed = settings.GetInt(key.c_str(), 0);
-        int boots_left = packed & 0xFFFF;
-        if (boots_left > 0) {
-            ESP_LOGW(TAG, "UDP uplink was unhealthy on this network; using WebSocket "
-                          "(%d more boots before MQTT is retried)", boots_left);
-            prefer_websocket = true;
-            settings.SetInt(key.c_str(), (packed & ~0xFFFF) | (boots_left - 1));
-        }
-    }
-
-    udp_probe_active_ = false;
-    if (prefer_websocket && ota_->HasWebsocketConfig()) {
-        protocol_ = std::make_unique<WebsocketProtocol>();
-    } else if (ota_->HasMqttConfig()) {
+    // Prefer WebSocket where the MQTT protocol's UDP audio was found blocked
+    bool udp_blocked = ota_->HasWebsocketConfig() && MqttProtocol::IsUdpBlockedOnThisNetwork();
+    if (ota_->HasMqttConfig() && !udp_blocked) {
         protocol_ = std::make_unique<MqttProtocol>();
-        // Only probe the UDP uplink if a WebSocket fallback is available
-        udp_probe_active_ = ota_->HasWebsocketConfig();
     } else if (ota_->HasWebsocketConfig()) {
         protocol_ = std::make_unique<WebsocketProtocol>();
     } else {
         ESP_LOGW(TAG, "No protocol specified in the OTA config, using MQTT");
         protocol_ = std::make_unique<MqttProtocol>();
     }
-
-    SetupProtocolCallbacks();
-}
-
-void Application::SetupProtocolCallbacks() {
-    // Wires callbacks on protocol_ and starts it. Must not touch ota_: this
-    // also runs at fallback time, long after ota_ has been released.
-    auto& board = Board::GetInstance();
-    auto display = board.GetDisplay();
-    auto codec = board.GetAudioCodec();
 
     protocol_->OnConnected([this]() { DismissAlert(); });
 
@@ -591,10 +568,6 @@ void Application::SetupProtocolCallbacks() {
 
     protocol_->OnIncomingAudio([this](std::unique_ptr<AudioStreamPacket> packet) {
         if (GetDeviceState() == kDeviceStateSpeaking) {
-            last_incoming_audio_time_.store(esp_timer_get_time());
-            if (opus_forward_callback_) {
-                opus_forward_callback_(packet->payload, packet->sample_rate, packet->frame_duration);
-            }
             audio_service_.PushPacketToDecodeQueue(std::move(packet));
         }
     });
@@ -615,7 +588,6 @@ void Application::SetupProtocolCallbacks() {
             auto display = Board::GetInstance().GetDisplay();
             display->SetChatMessage("system", "");
             SetDeviceState(kDeviceStateIdle);
-            EvaluateUplinkProbe();
         });
     });
 
@@ -626,7 +598,40 @@ void Application::SetupProtocolCallbacks() {
             ESP_LOGW(TAG, "Incoming JSON message has no type");
             return;
         }
-        if (strcmp(type->valuestring, "tts") == 0) {
+        if (strcmp(type->valuestring, "notify") == 0) {
+            auto audio_url = cJSON_GetObjectItem(root, "audio_url");
+            if (!cJSON_IsString(audio_url) || audio_url->valuestring[0] == '\0') {
+                ESP_LOGW(TAG, "Notify message requires audio_url");
+                return;
+            }
+
+            std::vector<NotifySubtitle> subtitles;
+            auto subtitles_json = cJSON_GetObjectItem(root, "subtitles");
+            if (subtitles_json != nullptr && !cJSON_IsArray(subtitles_json)) {
+                ESP_LOGW(TAG, "Notify subtitles must be an array");
+                return;
+            }
+            if (cJSON_IsArray(subtitles_json)) {
+                cJSON* item = nullptr;
+                cJSON_ArrayForEach (item, subtitles_json) {
+                    auto start_ms = cJSON_GetObjectItem(item, "start_ms");
+                    auto text = cJSON_GetObjectItem(item, "text");
+                    if (!cJSON_IsNumber(start_ms) || start_ms->valuedouble < 0 ||
+                        start_ms->valuedouble > std::numeric_limits<uint32_t>::max() ||
+                        !cJSON_IsString(text)) {
+                        ESP_LOGW(TAG, "Ignoring invalid notify subtitle");
+                        continue;
+                    }
+                    subtitles.push_back({.start_ms = static_cast<uint32_t>(start_ms->valuedouble),
+                                         .text = text->valuestring});
+                }
+            }
+
+            Schedule([this, url = std::string(audio_url->valuestring),
+                      subtitles = std::move(subtitles)]() mutable {
+                StartNotification(std::move(url), std::move(subtitles));
+            });
+        } else if (strcmp(type->valuestring, "tts") == 0) {
             auto state = cJSON_GetObjectItem(root, "state");
             if (!cJSON_IsString(state)) {
                 return;
@@ -634,7 +639,6 @@ void Application::SetupProtocolCallbacks() {
             if (strcmp(state->valuestring, "start") == 0) {
                 Schedule([this]() {
                     aborted_ = false;
-                    last_incoming_audio_time_.store(esp_timer_get_time());
                     SetDeviceState(kDeviceStateSpeaking);
                 });
             } else if (strcmp(state->valuestring, "stop") == 0) {
@@ -648,7 +652,6 @@ void Application::SetupProtocolCallbacks() {
                     }
                 });
             } else if (strcmp(state->valuestring, "sentence_start") == 0) {
-                last_incoming_audio_time_.store(esp_timer_get_time());
                 auto text = cJSON_GetObjectItem(root, "text");
                 if (cJSON_IsString(text)) {
                     std::vector<TextGlyph> glyphs;
@@ -665,12 +668,6 @@ void Application::SetupProtocolCallbacks() {
                 }
             }
         } else if (strcmp(type->valuestring, "stt") == 0) {
-            // Only trust an stt message as uplink proof if voiced audio was
-            // actually sent this segment: the wake word text is echoed back
-            // by the server as an stt message without any audio involved.
-            if (listen_voice_packets_ >= 10) {
-                listen_had_stt_ = true;
-            }
             auto text = cJSON_GetObjectItem(root, "text");
             if (cJSON_IsString(text)) {
                 std::vector<TextGlyph> glyphs;
@@ -721,12 +718,16 @@ void Application::SetupProtocolCallbacks() {
 #if CONFIG_RECEIVE_CUSTOM_MESSAGE
         } else if (strcmp(type->valuestring, "custom") == 0) {
             auto payload = cJSON_GetObjectItem(root, "payload");
-            ESP_LOGI(TAG, "Received custom message: %s", cJSON_PrintUnformatted(root));
+            CJsonStringUniquePtr root_json(cJSON_PrintUnformatted(root));
+            ESP_LOGI(TAG, "Received custom message: %s", root_json ? root_json.get() : "");
             if (cJSON_IsObject(payload)) {
-                Schedule(
-                    [this, display, payload_str = std::string(cJSON_PrintUnformatted(payload))]() {
-                        display->SetChatMessage("system", payload_str.c_str());
-                    });
+                CJsonStringUniquePtr payload_json(cJSON_PrintUnformatted(payload));
+                if (payload_json) {
+                    Schedule(
+                        [this, display, payload_str = std::string(payload_json.get())]() {
+                            display->SetChatMessage("system", payload_str.c_str());
+                        });
+                }
             } else {
                 ESP_LOGW(TAG, "Invalid custom message format: missing payload");
             }
@@ -737,77 +738,6 @@ void Application::SetupProtocolCallbacks() {
     });
 
     protocol_->Start();
-}
-
-std::string Application::UplinkFallbackKey() {
-    // Bind the WebSocket fallback to the network it was decided on: UDP being
-    // blackholed here says nothing about the next network. Boards without WiFi
-    // (cellular) keep a single global key.
-    wifi_ap_record_t ap;
-    if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
-        char key[16];  // "ws_" + 12 hex digits fits the 15-char NVS key limit
-        snprintf(key, sizeof(key), "ws_%02x%02x%02x%02x%02x%02x", ap.bssid[0], ap.bssid[1],
-                 ap.bssid[2], ap.bssid[3], ap.bssid[4], ap.bssid[5]);
-        return std::string(key);
-    }
-    return "force_ws";
-}
-
-bool Application::EvaluateUplinkProbe() {
-    // Runs in the main task. Judges the listening segment that just ended.
-    if (!udp_probe_active_) {
-        return false;
-    }
-    constexpr int kMinVoicedPackets = 30;  // ~1.8s of voiced audio
-    constexpr int kMaxStrikes = 2;
-
-    if (listen_had_stt_) {
-        // The server transcribed something: the UDP uplink works. Stop probing.
-        ESP_LOGI(TAG, "UDP uplink verified healthy, probe finished");
-        udp_probe_active_ = false;
-        // This network works again: drop the penalty so a future problem starts
-        // from the short backoff rather than the escalated one.
-        Settings settings("protocol", true);
-        settings.SetInt(UplinkFallbackKey().c_str(), 0);
-    } else if (listen_voice_packets_ >= kMinVoicedPackets) {
-        udp_uplink_strikes_++;
-        ESP_LOGW(TAG, "Voiced audio sent (%d packets) but no STT came back (strike %d/%d)",
-                 listen_voice_packets_, udp_uplink_strikes_, kMaxStrikes);
-        if (udp_uplink_strikes_ >= kMaxStrikes) {
-            FallbackToWebsocket();
-            listen_voice_packets_ = 0;
-            listen_had_stt_ = false;
-            return true;
-        }
-    }
-    listen_voice_packets_ = 0;
-    listen_had_stt_ = false;
-    return false;
-}
-
-void Application::FallbackToWebsocket() {
-    // The network is silently dropping the MQTT protocol's UDP audio (common
-    // behind transparent proxies). Switch to WebSocket and remember it.
-    ESP_LOGE(TAG, "UDP uplink appears blackholed, falling back to WebSocket");
-    {
-        auto key = UplinkFallbackKey();
-        Settings settings("protocol", true);
-        int packed = settings.GetInt(key.c_str(), 0);
-        int penalty = (packed >> 16) & 0xFFFF;
-        penalty = penalty == 0 ? kWsFallbackInitialBoots
-                               : std::min(penalty * 2, kWsFallbackMaxBoots);
-        settings.SetInt(key.c_str(), (penalty << 16) | penalty);
-        ESP_LOGW(TAG, "Forcing WebSocket for the next %d boots on this network", penalty);
-    }
-    udp_probe_active_ = false;
-    if (protocol_ && protocol_->IsAudioChannelOpened()) {
-        protocol_->CloseAudioChannel();
-    }
-    // Swapping protocols in place leaves the audio pipeline in an inconsistent
-    // state (wake word detection stopped working after an in-place swap). This
-    // happens at most once per network, so take the deterministic path: reboot
-    // and come up on WebSocket.
-    Schedule([this]() { Reboot(); });
 }
 
 void Application::ShowActivationCode(const std::string& code, const std::string& message) {
@@ -847,6 +777,7 @@ void Application::Alert(const char* status, const char* message, const char* emo
 }
 
 void Application::DismissAlert() {
+    last_error_message_.clear();
     if (GetDeviceState() == kDeviceStateIdle) {
         auto display = Board::GetInstance().GetDisplay();
         display->SetStatus(Lang::Strings::STANDBY);
@@ -863,6 +794,11 @@ void Application::StopListening() { xEventGroupSetBits(event_group_, MAIN_EVENT_
 
 void Application::HandleToggleChatEvent() {
     auto state = GetDeviceState();
+
+    if (state == kDeviceStateNotifying) {
+        StopNotification();
+        state = kDeviceStateIdle;
+    }
 
     if (state == kDeviceStateActivating) {
         SetDeviceState(kDeviceStateIdle);
@@ -923,6 +859,11 @@ void Application::ContinueOpenAudioChannel(ListeningMode mode) {
 void Application::HandleStartListeningEvent() {
     auto state = GetDeviceState();
 
+    if (state == kDeviceStateNotifying) {
+        StopNotification();
+        state = kDeviceStateIdle;
+    }
+
     if (state == kDeviceStateActivating) {
         SetDeviceState(kDeviceStateIdle);
         return;
@@ -954,7 +895,9 @@ void Application::HandleStartListeningEvent() {
 void Application::HandleStopListeningEvent() {
     auto state = GetDeviceState();
 
-    if (state == kDeviceStateAudioTesting) {
+    if (state == kDeviceStateNotifying) {
+        StopNotification();
+    } else if (state == kDeviceStateAudioTesting) {
         audio_service_.EnableAudioTesting(false);
         SetDeviceState(kDeviceStateWifiConfiguring);
         return;
@@ -976,6 +919,9 @@ void Application::HandleWakeWordDetectedEvent() {
     ESP_LOGI(TAG, "Wake word detected: %s (state: %d)", wake_word.c_str(), (int)state);
 
     if (state == kDeviceStateIdle) {
+        BeginWakeWordInvoke(wake_word);
+    } else if (state == kDeviceStateNotifying) {
+        StopNotification();
         BeginWakeWordInvoke(wake_word);
     } else if (state == kDeviceStateSpeaking || state == kDeviceStateListening) {
         AbortSpeaking(kAbortReasonWakeWordDetected);
@@ -1001,9 +947,8 @@ void Application::HandleWakeWordDetectedEvent() {
 }
 
 void Application::BeginWakeWordInvoke(const std::string& wake_word) {
-    // The wake-word cache keeps filling while the channel connects (bridge in
-    // the AFE engine); encoding is deferred to ContinueWakeWordInvoke so the
-    // snapshot includes speech spoken during the connect gap.
+    // Must run in the main task with the device in idle state
+    audio_service_.EncodeWakeWord();
 
     // Always pass through the connecting state, even if the audio channel is
     // already opened. ContinueWakeWordInvoke() rejects any other state, so
@@ -1047,8 +992,7 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
 
     ESP_LOGI(TAG, "Wake word detected: %s", wake_word.c_str());
 #if CONFIG_SEND_WAKE_WORD_DATA
-    // Snapshot the cache now (wake phrase + connect-gap speech) and send it
-    audio_service_.EncodeWakeWord();
+    // Encode and send the wake word data to the server
     while (auto packet = audio_service_.PopWakeWordPacket()) {
         protocol_->SendAudio(std::move(packet));
     }
@@ -1056,9 +1000,6 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
     protocol_->SendWakeWordDetected(wake_word);
     SetListeningMode(GetDefaultListeningMode());
 #else
-    // Even without sending, run the encoder once to stop the cache bridge and
-    // clear the ring buffer.
-    audio_service_.EncodeWakeWord();
     // Set flag to play popup sound after state changes to listening
     // (PlaySound here would be cleared by ResetDecoder in EnableVoiceProcessing)
     play_popup_on_listening_ = true;
@@ -1081,9 +1022,15 @@ void Application::HandleStateChangedEvent() {
     switch (new_state) {
         case kDeviceStateUnknown:
         case kDeviceStateIdle:
-            display->SetStatus(Lang::Strings::STANDBY);
-            display->ClearChatMessages();    // Clear messages first
-            display->SetEmotion("neutral");  // Then set emotion (wechat mode checks child count)
+            // Keep a just-raised network error visible. SetDeviceState(idle)
+            // queues STATE_CHANGED after Alert(), and the idle handler would
+            // otherwise wipe the status, emotion, and chat message.
+            if (last_error_message_.empty()) {
+                display->SetStatus(Lang::Strings::STANDBY);
+                display->ClearChatMessages();  // Clear messages first
+                display->SetEmotion(
+                    "neutral");  // Then set emotion (wechat mode checks child count)
+            }
             audio_service_.EnableVoiceProcessing(false);
             audio_service_.EnableWakeWordDetection(true);
             break;
@@ -1121,6 +1068,11 @@ void Application::HandleStateChangedEvent() {
             }
             audio_service_.ResetDecoder();
             break;
+        case kDeviceStateNotifying:
+            display->SetStatus(Lang::Strings::SPEAKING);
+            audio_service_.EnableVoiceProcessing(false);
+            audio_service_.EnableWakeWordDetection(audio_service_.IsAfeWakeWord());
+            break;
         case kDeviceStateWifiConfiguring:
             audio_service_.EnableVoiceProcessing(false);
             audio_service_.EnableWakeWordDetection(false);
@@ -1131,22 +1083,78 @@ void Application::HandleStateChangedEvent() {
     }
 }
 
+void Application::ShowStartupWakeWordHint() {
+    // A coalesced activation/state event can queue another idle UI cleanup.
+    // Wait for it before adding the hint, or ClearChatMessages() would erase it.
+    if (!pending_startup_wake_word_hint_ ||
+        (xEventGroupGetBits(event_group_) & MAIN_EVENT_STATE_CHANGED)) {
+        return;
+    }
+    pending_startup_wake_word_hint_ = false;
+    const auto state = GetDeviceState();
+    const bool wake_word_running = audio_service_.IsWakeWordRunning();
+    if (state != kDeviceStateIdle || !last_error_message_.empty() || !wake_word_running) {
+        ESP_LOGI(TAG, "Startup wake word hint skipped (state=%d, wake word running=%d, error=%d)",
+                 static_cast<int>(state), wake_word_running, !last_error_message_.empty());
+        return;
+    }
+
+    const auto wake_words = audio_service_.GetWakeWords();
+    std::string words;
+    for (auto it = wake_words.begin(); it != wake_words.end(); ++it) {
+        if (it->empty() || std::find(wake_words.begin(), it, *it) != it) {
+            continue;
+        }
+        if (!words.empty()) {
+            words += " / ";
+        }
+        words += *it;
+    }
+    if (words.empty()) {
+        ESP_LOGW(TAG, "Startup wake word hint skipped: no available wake words");
+        return;
+    }
+    std::string message = Lang::Strings::WAKE_WORD_HINT;
+    const auto placeholder = message.find("%s");
+    if (placeholder == std::string::npos) {
+        ESP_LOGE(TAG, "Startup wake word hint skipped: invalid message template");
+        return;
+    }
+    message.replace(placeholder, 2, words);
+    if (startup_wake_word_hint_timer_ == nullptr) {
+        esp_timer_create_args_t timer_args = {
+            .callback =
+                [](void* arg) {
+                    auto app = static_cast<Application*>(arg);
+                    xEventGroupSetBits(app->event_group_, MAIN_EVENT_STARTUP_HINT_TIMEOUT);
+                },
+            .arg = this,
+            .dispatch_method = ESP_TIMER_TASK,
+            .name = "startup_hint",
+            .skip_unhandled_events = false,
+        };
+        ESP_ERROR_CHECK(esp_timer_create(&timer_args, &startup_wake_word_hint_timer_));
+    }
+    ESP_LOGI(TAG, "Startup wake word hint: %s", message.c_str());
+    Board::GetInstance().GetDisplay()->SetChatMessage("assistant", message.c_str());
+    startup_wake_word_hint_message_ = std::move(message);
+    ESP_ERROR_CHECK(esp_timer_start_once(startup_wake_word_hint_timer_, 5000 * 1000));
+}
+
+void Application::HideStartupWakeWordHint() {
+    if (startup_wake_word_hint_message_.empty()) {
+        return;
+    }
+    // A conversation or alert may have replaced the hint while its timer was running.
+    Board::GetInstance().GetDisplay()->RemoveChatMessage("assistant",
+                                                         startup_wake_word_hint_message_.c_str());
+    startup_wake_word_hint_message_.clear();
+}
+
 void Application::StartListeningAudio() {
     // Runs in the main loop, either directly from HandleStateChangedEvent or
     // deferred via MAIN_EVENT_PLAYBACK_DRAINED once the playback queue drains.
     if (GetDeviceState() != kDeviceStateListening) {
-        return;
-    }
-
-    // A new listening segment begins: judge the previous one first. If this
-    // triggers the WebSocket fallback, the device returns to idle.
-    if (EvaluateUplinkProbe()) {
-        // Returning here aborts the listening startup half-way: voice processing
-        // may still be running from the previous segment while wake word
-        // detection is already off, leaving the device deaf until some later
-        // state change happens to fix it. Reset both synchronously.
-        audio_service_.EnableVoiceProcessing(false);
-        audio_service_.EnableWakeWordDetection(true);
         return;
     }
 
@@ -1171,6 +1179,72 @@ void Application::ConfigureWakeWordForListening() {
     // Disable wake word detection in listening mode
     audio_service_.EnableWakeWordDetection(false);
 #endif
+}
+
+void Application::StartNotification(std::string audio_url, std::vector<NotifySubtitle> subtitles) {
+    if (GetDeviceState() != kDeviceStateIdle || notify_player_.IsBusy()) {
+        ESP_LOGW(TAG, "Ignoring notify message while device is busy");
+        return;
+    }
+
+    auto& board = Board::GetInstance();
+    board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
+    audio_service_.EnableVoiceProcessing(false);
+    audio_service_.EnableWakeWordDetection(audio_service_.IsAfeWakeWord());
+    audio_service_.ReleaseWakeWordResources();
+    while (audio_service_.PopPacketFromSendQueue()) {
+        // Discard microphone audio left over from a previous conversation.
+    }
+
+    if (!SetDeviceState(kDeviceStateNotifying)) {
+        board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+        return;
+    }
+
+    audio_service_.ResetDecoder();
+    uint32_t playback_id = ++notification_playback_id_;
+    if (playback_id == 0) {
+        playback_id = ++notification_playback_id_;
+    }
+    audio_service_.PlaySound(Lang::Sounds::OGG_POPUP);
+
+    bool started = notify_player_.Start(
+        std::move(audio_url), std::move(subtitles), playback_id,
+        [this](uint32_t id, const std::string& text) {
+            Schedule([this, id, text]() {
+                if (GetDeviceState() == kDeviceStateNotifying && notification_playback_id_ == id) {
+                    Board::GetInstance().GetDisplay()->SetChatMessage("assistant", text.c_str());
+                }
+            });
+        },
+        [this](uint32_t id, bool success) {
+            Schedule([this, id, success]() { HandleNotificationFinished(id, success); });
+        });
+
+    if (!started) {
+        ESP_LOGE(TAG, "Failed to start notification playback");
+        StopNotification();
+    }
+}
+
+void Application::StopNotification() {
+    notify_player_.Stop();
+    audio_service_.ResetDecoder();
+    auto& board = Board::GetInstance();
+    board.GetDisplay()->SetChatMessage("assistant", "");
+    board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+    if (GetDeviceState() == kDeviceStateNotifying) {
+        SetDeviceState(kDeviceStateIdle);
+    }
+}
+
+void Application::HandleNotificationFinished(uint32_t playback_id, bool success) {
+    if (GetDeviceState() != kDeviceStateNotifying || notification_playback_id_ != playback_id) {
+        return;
+    }
+    ESP_LOGI(TAG, "Notification playback %lu %s", static_cast<unsigned long>(playback_id),
+             success ? "completed" : "failed");
+    StopNotification();
 }
 
 void Application::Schedule(std::function<void()>&& callback) {
@@ -1200,6 +1274,9 @@ ListeningMode Application::GetDefaultListeningMode() const {
 
 void Application::Reboot() {
     ESP_LOGI(TAG, "Rebooting...");
+    if (GetDeviceState() == kDeviceStateNotifying) {
+        StopNotification();
+    }
     // Disconnect the audio channel
     if (protocol_ && protocol_->IsAudioChannelOpened()) {
         protocol_->CloseAudioChannel();
@@ -1217,6 +1294,10 @@ bool Application::UpgradeFirmware(const std::string& url, const std::string& ver
 
     std::string upgrade_url = url;
     std::string version_info = version.empty() ? "(Manual upgrade)" : version;
+
+    if (GetDeviceState() == kDeviceStateNotifying) {
+        StopNotification();
+    }
 
     // Close audio channel if it's open
     if (protocol_ && protocol_->IsAudioChannelOpened()) {
@@ -1278,6 +1359,13 @@ void Application::WakeWordInvoke(const std::string& wake_word) {
         // callbacks), so schedule the invocation instead of running it here
         Schedule([this, wake_word]() {
             if (GetDeviceState() == kDeviceStateIdle) {
+                BeginWakeWordInvoke(wake_word);
+            }
+        });
+    } else if (state == kDeviceStateNotifying) {
+        Schedule([this, wake_word]() {
+            if (GetDeviceState() == kDeviceStateNotifying) {
+                StopNotification();
                 BeginWakeWordInvoke(wake_word);
             }
         });
@@ -1356,6 +1444,9 @@ void Application::PlaySound(const std::string_view& sound) { audio_service_.Play
 
 void Application::ResetProtocol() {
     Schedule([this]() {
+        if (GetDeviceState() == kDeviceStateNotifying) {
+            StopNotification();
+        }
         // Close audio channel if opened
         if (protocol_ && protocol_->IsAudioChannelOpened()) {
             protocol_->CloseAudioChannel();
