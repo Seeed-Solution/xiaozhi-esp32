@@ -32,17 +32,26 @@ static std::string MakeDetectWakeWord(int count, const std::string& class_name) 
     return "<d>" + prefix + TruncateUtf8(class_name, budget) + "</d>";
 }
 
-static bool __himax_keepalive_check(sscma_client_handle_t client)
+static bool __himax_keepalive_check(sscma_client_handle_t client,
+                                    std::mutex& sscma_mutex,
+                                    const std::atomic<bool>& capture_in_progress,
+                                    const std::atomic<bool>& single_shot_pending)
 {
     esp_err_t ret = ESP_OK;
-    sscma_client_reply_t reply = {0};
     int retry = 3;
-    while(retry--) {
-        ret = sscma_client_request(client, CMD_PREFIX CMD_AT_ID CMD_QUERY CMD_SUFFIX, &reply, true, pdMS_TO_TICKS(2000));
+    while (retry--) {
+        if (capture_in_progress.load() || single_shot_pending.load()) {
+            return true;
+        }
+        sscma_client_reply_t reply = {0};
+        {
+            std::lock_guard<std::mutex> lock(sscma_mutex);
+            ret = sscma_client_request(client, CMD_PREFIX CMD_AT_ID CMD_QUERY CMD_SUFFIX, &reply, true, pdMS_TO_TICKS(2000));
+        }
         if (reply.payload != NULL) {
             sscma_client_reply_clear(&reply);
         }
-        if( ret != ESP_OK ) {
+        if (ret != ESP_OK) {
             ESP_LOGE(TAG, "Himax keepalive check failed: %d", ret);
             vTaskDelay(pdMS_TO_TICKS(100));
         } else {
@@ -617,14 +626,14 @@ SscmaCamera::SscmaCamera(esp_io_expander_handle_t io_exp_handle) {
                 continue;
             }
 
-            if (esp_timer_get_time() - last_keepalive_time > 10 * 1000000) {
+            if (!this_->single_shot_pending_.load() &&
+                esp_timer_get_time() - last_keepalive_time > 10 * 1000000) {
                 last_keepalive_time = esp_timer_get_time();
-                bool keepalive_ok = false;
-                {
-                    std::lock_guard<std::mutex> lock(this_->sscma_mutex_);
-                    keepalive_ok = __himax_keepalive_check(this_->sscma_client_handle_);
-                }
-                if (!keepalive_ok) {
+                bool keepalive_ok = __himax_keepalive_check(
+                    this_->sscma_client_handle_, this_->sscma_mutex_,
+                    this_->capture_in_progress_, this_->single_shot_pending_);
+                if (!keepalive_ok && !this_->capture_in_progress_.load() &&
+                    !this_->single_shot_pending_.load()) {
                     ESP_LOGE(TAG, "restart himax");
                     {
                         std::lock_guard<std::mutex> lock(this_->sscma_mutex_);
@@ -2030,6 +2039,10 @@ FaceRecognition::SpeakerIdentity SscmaCamera::IdentifyOnce(
         return s;  // valid=false
     }
 
+    // Lower priority for both lan and local paths so base64/JPEG decode and
+    // embedding matching never preempt audio_input (prio 8) or audio_output (prio 4).
+    TaskPriorityReset priority_reset(1);
+
     // ---- dispatch (moved verbatim from the self.face.identify lambda) ----
     // Mode + endpoint come from the warehouse platform's face config, pushed down
     // with the library (batch-update -> NVS face.id_*):
@@ -2042,7 +2055,6 @@ FaceRecognition::SpeakerIdentity SscmaCamera::IdentifyOnce(
     auto& rec = FaceRecognition::GetInstance();
     bool remote_answered = false;
     if (id_mode == "lan" && !id_url.empty()) {
-        TaskPriorityReset priority_reset(1);
         // F4: httpd-worker path passes allow_preview=false -> CaptureImpl skips
         // preview upload; MCP main-loop path keeps the on-screen preview.
         if (this->CaptureImpl(allow_preview)) {
