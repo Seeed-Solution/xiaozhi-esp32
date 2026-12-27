@@ -205,9 +205,10 @@ class CustomLcdDisplay : public SpiLcdDisplay {
         }
 
         // 重写方法以支持远程显示状态同步
-        void SetEmotion(const char* emotion) override {
-            SpiLcdDisplay::SetEmotion(emotion);
+        bool SetEmotion(const char* emotion) override {
+            bool applied = SpiLcdDisplay::SetEmotion(emotion);
             RemoteDisplay::GetInstance()->SendEmotion(emotion);
+            return applied;
         }
 
         void SetStatus(const char* status) override {
