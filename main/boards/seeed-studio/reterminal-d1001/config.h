@@ -15,6 +15,19 @@
 // (CODEC_DEFAULT_ADC_VOLUME = 37.5 dB). With the default 0 dB the mics are
 // ~40 dB down and the wake word fires on noise while ASR hears nothing.
 #define AUDIO_MIC_GAIN 37.5f
+// ES7210 analog gain for the DAC electrical loopback reference channel
+// (physical MIC3 -> TDM slot 1). Kept at 0 dB to avoid clipping the pre-PA
+// loopback signal.
+#ifndef AUDIO_REF_GAIN
+#define AUDIO_REF_GAIN 0.0f
+#endif
+// Enable dual-microphone + hardware loopback reference ("MMR", 3 channels) on
+// ES7210 TDM4 (slot 0 = Mic1, slot 2 = Mic2, slot 1 = DAC loopback Ref).
+// Set to 0 to fall back to single-microphone + reference ("MR", 2 channels)
+// for hardware A/B testing.
+#ifndef D1001_ENABLE_DUAL_MIC_MMR
+#define D1001_ENABLE_DUAL_MIC_MMR 1
+#endif
 #define AUDIO_INPUT_SAMPLE_RATE 16000
 #define AUDIO_OUTPUT_SAMPLE_RATE 24000
 

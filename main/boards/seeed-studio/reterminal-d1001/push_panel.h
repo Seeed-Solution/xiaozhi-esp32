@@ -7,10 +7,11 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 
-#include <functional>
-#include <string>
+#include <atomic>
 #include <deque>
+#include <functional>
 #include <mutex>
+#include <string>
 #include <vector>
 
 // Small HTTP server that lets LAN clients push content onto the screen.
@@ -101,6 +102,7 @@ private:
     void RenderMarkdown(const std::string& text);
     void RenderTable(const std::vector<std::string>& lines);
     void AddTextBlock(const std::string& text, int heading_level);
+    void CompleteChoiceAsync(httpd_req_t* async_req, int timeout_s);
 
     LcdDisplay* display_;
     BottomInsetProvider bottom_inset_;
@@ -119,12 +121,16 @@ private:
     lv_timer_t* ttl_timer_ = nullptr;  // auto-dismiss timer (nullptr = keep)
     bool large_text_ = false;          // body text uses the 30px font
 
-    // Pending /panel/choice state. The HTTP worker blocks on the semaphore;
-    // the LVGL task gives it when an option (or the close button) is tapped.
+    // Pending /panel/choice state. The HTTP request is detached via
+    // httpd_req_async_handler_begin() and waited on by a dedicated worker task
+    // so httpd stays responsive for /panel/close and other endpoints.
+    // choice_options_, choice_selected_, and choice_pending_ are guarded by the
+    // display lock.
     SemaphoreHandle_t choice_sem_ = nullptr;
     std::vector<std::string> choice_options_;
-    volatile int choice_selected_ = -1;
-    volatile bool choice_pending_ = false;
+    int choice_selected_ = -2;
+    bool choice_pending_ = false;
+    std::atomic<bool> choice_in_flight_{false};
     struct WakeRequestRecord {
         std::string id;
         std::string fingerprint;

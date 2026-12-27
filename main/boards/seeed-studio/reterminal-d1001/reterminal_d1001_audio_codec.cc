@@ -13,11 +13,17 @@ ReTerminalD1001AudioCodec::ReTerminalD1001AudioCodec(i2c_master_bus_handle_t i2c
                                                      int output_sample_rate) {
     duplex_ = true;
     input_gain_ = AUDIO_MIC_GAIN;
-    // TDM carries 4 slots: 0/2 = mics, 1 = DAC playback loopback (electrical,
-    // pre-PA), 3 = empty. Slot 0 + slot 1 give the AFE an "MR" pair, enabling
-    // on-device AEC and full-duplex (realtime) listening.
+    // TDM carries 4 slots: 0 = Mic1 (MIC1), 1 = DAC playback loopback
+    // (electrical, pre-PA, MIC3), 2 = Mic2 (MIC2), 3 = empty (MIC4).
+    // With D1001_ENABLE_DUAL_MIC_MMR == 1, emit 3 channels in "MMR" order
+    // (Mic1, Mic2, Ref) for AfeAudioEngine dual-mic + hardware loopback AEC;
+    // otherwise fall back to 2-channel "MR" (Mic1, Ref).
     input_reference_ = true;
-    input_channels_ = 2;
+#if D1001_ENABLE_DUAL_MIC_MMR
+    input_channels_ = input_reference_ ? 3 : 2;
+#else
+    input_channels_ = input_reference_ ? 2 : 1;
+#endif
     input_sample_rate_ = input_sample_rate;
     output_sample_rate_ = output_sample_rate;
 
@@ -107,7 +113,18 @@ ReTerminalD1001AudioCodec::ReTerminalD1001AudioCodec(i2c_master_bus_handle_t i2c
     input_dev_ = esp_codec_dev_new(&dev_cfg);
     assert(input_dev_ != nullptr);
 
-    ESP_LOGI(TAG, "D1001 audio codec initialized (TX I2S0 std, RX I2S1 TDM4)");
+    const char* input_mode = "M";
+    if (input_channels_ == 3 && input_reference_) {
+        input_mode = "MMR";
+    } else if (input_channels_ == 2 && input_reference_) {
+        input_mode = "MR";
+    } else if (input_channels_ == 2) {
+        input_mode = "MM";
+    }
+    ESP_LOGI(TAG,
+             "D1001 audio codec initialized (TX I2S0 std, RX I2S1 TDM4, mode=%s, ch=%d, "
+             "mic_gain=%.1fdB, ref_gain=%.1fdB)",
+             input_mode, input_channels_, input_gain_, AUDIO_REF_GAIN);
 }
 
 ReTerminalD1001AudioCodec::~ReTerminalD1001AudioCodec() {
@@ -273,19 +290,28 @@ void ReTerminalD1001AudioCodec::EnableInput(bool enable) {
         esp_codec_dev_sample_info_t fs = {
             .bits_per_sample = 16,
             .channel = 4,
-            .channel_mask = 0,
+            .channel_mask = ESP_CODEC_DEV_MAKE_CHANNEL_MASK(0) |
+                            ESP_CODEC_DEV_MAKE_CHANNEL_MASK(1) |
+                            ESP_CODEC_DEV_MAKE_CHANNEL_MASK(2) |
+                            ESP_CODEC_DEV_MAKE_CHANNEL_MASK(3),
             .sample_rate = (uint32_t)input_sample_rate_,
             .mclk_multiple = 0,
         };
         ESP_ERROR_CHECK(esp_codec_dev_open(input_dev_, &fs));
+        // ES7210 gain channel masks map to physical MIC inputs (MIC1..MIC4),
+        // whereas TDM wire slot order is (MIC1, MIC3, MIC2, MIC4):
+        //   - MASK(0) = MIC1 (TDM slot 0, Mic1) -> input_gain_
+        //   - MASK(1) = MIC2 (TDM slot 2, Mic2) -> input_gain_
+        //   - MASK(2) = MIC3 (TDM slot 1, DAC loopback Ref) -> AUDIO_REF_GAIN (0 dB)
+        //   - MASK(3) = MIC4 (TDM slot 3, unused) -> 0 dB
         ESP_ERROR_CHECK(esp_codec_dev_set_in_channel_gain(
             input_dev_, ESP_CODEC_DEV_MAKE_CHANNEL_MASK(0), input_gain_));
         ESP_ERROR_CHECK(esp_codec_dev_set_in_channel_gain(
             input_dev_, ESP_CODEC_DEV_MAKE_CHANNEL_MASK(1), input_gain_));
         ESP_ERROR_CHECK(esp_codec_dev_set_in_channel_gain(
-            input_dev_, ESP_CODEC_DEV_MAKE_CHANNEL_MASK(2), 0));
+            input_dev_, ESP_CODEC_DEV_MAKE_CHANNEL_MASK(2), AUDIO_REF_GAIN));
         ESP_ERROR_CHECK(esp_codec_dev_set_in_channel_gain(
-            input_dev_, ESP_CODEC_DEV_MAKE_CHANNEL_MASK(3), 0));
+            input_dev_, ESP_CODEC_DEV_MAKE_CHANNEL_MASK(3), 0.0f));
         rx_buf_.resize(AUDIO_CODEC_DMA_FRAME_NUM * 4);
     } else {
         ESP_ERROR_CHECK(esp_codec_dev_close(input_dev_));
@@ -343,18 +369,33 @@ int ReTerminalD1001AudioCodec::Read(int16_t* dest, int samples) {
         return 0;
     }
 
-    if (input_reference_) {
-        // TDM: slot 0 is Mic1, slot 1 is DAC Reference loopback
+    if (input_channels_ == 3 && input_reference_) {
+        // "MMR": slot 0 = Mic1, slot 2 = Mic2, slot 1 = DAC Reference loopback.
+        // Keep Ref in channel 2 to match AfeAudioEngine's "MMR" layout.
+        for (int i = 0; i < frames; ++i) {
+            dest[3 * i + 0] = rx_buf_[4 * i + 0];
+            dest[3 * i + 1] = rx_buf_[4 * i + 2];
+            dest[3 * i + 2] = rx_buf_[4 * i + 1];
+        }
+    } else if (input_channels_ == 2 && input_reference_) {
+        // "MR": slot 0 = Mic1, slot 1 = DAC Reference loopback.
         for (int i = 0; i < frames; ++i) {
             dest[2 * i + 0] = rx_buf_[4 * i + 0];
             dest[2 * i + 1] = rx_buf_[4 * i + 1];
         }
+    } else if (input_channels_ == 2) {
+        // "MM": slot 0 = Mic1, slot 2 = Mic2.
+        for (int i = 0; i < frames; ++i) {
+            dest[2 * i + 0] = rx_buf_[4 * i + 0];
+            dest[2 * i + 1] = rx_buf_[4 * i + 2];
+        }
     } else {
+        // "M": slot 0 = Mic1.
         for (int i = 0; i < frames; ++i) {
             dest[i] = rx_buf_[4 * i + 0];
         }
     }
-    return samples;
+    return frames * input_channels_;
 }
 
 int ReTerminalD1001AudioCodec::Write(const int16_t* data, int samples) {
