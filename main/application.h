@@ -39,6 +39,7 @@
 #define MAIN_EVENT_PLAYBACK_DRAINED     (1 << 13)
 #define MAIN_EVENT_STARTUP_HINT_TIMEOUT (1 << 14)
 #define MAIN_EVENT_PROTOCOL_PENDING (1 << 15)
+#define MAIN_EVENT_TURN_METRICS_READY (1 << 16)
 
 enum AecMode {
     kAecOff,
@@ -111,6 +112,12 @@ public:
      */
     void StopListening();
 
+    /**
+     * Preconnect audio channel while idle (thread-safe, debounced)
+     * Schedules connection setup on the main loop without forcing Listening state.
+     */
+    void PreconnectAudioChannel();
+
     void Reboot();
     void WakeWordInvoke(const std::string& wake_word);
     bool UpgradeFirmware(const std::string& url, const std::string& version = "");
@@ -155,7 +162,26 @@ private:
 
     std::function<void(const std::string&)> mcp_broadcast_callback_;
 
+    struct TurnLatencyMetrics {
+        std::atomic<int64_t> wake_or_start_us{0};
+        std::atomic<int64_t> channel_open_us{0};
+        std::atomic<int64_t> speech_end_us{0};
+        std::atomic<int64_t> first_audio_rx_us{0};
+        std::atomic<int64_t> first_pcm_out_us{0};
+        std::atomic<bool> logged{false};
+    };
+
+    static constexpr int64_t kPreconnectCooldownUs = 5 * 1000 * 1000;
+    static constexpr int64_t kPreconnectIdleTimeoutUs = 30 * 1000 * 1000;
+
     bool has_server_time_ = false;
+    bool network_connected_ = false;
+    bool preconnected_idle_channel_ = false;
+    int64_t preconnect_opened_us_ = 0;
+    std::atomic<bool> preconnect_pending_{false};
+    std::atomic<bool> preconnect_in_progress_{false};
+    std::atomic<int64_t> last_preconnect_us_{0};
+    TurnLatencyMetrics turn_metrics_;
     bool startup_completed_ = false;
     bool pending_startup_wake_word_hint_ = false;
     bool aborted_ = false;
@@ -167,6 +193,7 @@ private:
     static constexpr size_t kTtsStartupFrames = 8;
     std::vector<std::unique_ptr<AudioStreamPacket>> pending_tts_packets_;
     uint32_t tts_epoch_ = 0;
+    uint32_t tts_startup_drop_count_ = 0;
     bool tts_start_pending_ = false;
     bool tts_overflow_logged_ = false;
     bool tts_accepting_ = false;
@@ -195,11 +222,19 @@ private:
     void HandleNetworkDisconnectedEvent();
     void HandleActivationDoneEvent();
     void HandleWakeWordDetectedEvent();
+    void HandlePreconnectAudioChannel();
     void ContinueOpenAudioChannel(ListeningMode mode);
     void BeginWakeWordInvoke(const std::string& wake_word);
     void ContinueWakeWordInvoke(const std::string& wake_word);
     void StartListeningAudio();
     void ConfigureWakeWordForListening();
+    void BeginTurnMetrics();
+    void MarkTurnChannelOpen();
+    void MarkTurnSpeechEnd(bool overwrite);
+    void MarkTurnFirstAudioRx();
+    void ResetTurnPlaybackMetrics();
+    bool IsTurnMetricsLogged() const;
+    void LogTurnMetrics();
     void ShowStartupWakeWordHint();
     void HideStartupWakeWordHint();
     void StartNotification(std::string audio_url, std::vector<NotifySubtitle> subtitles);
