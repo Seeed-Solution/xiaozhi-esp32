@@ -80,15 +80,27 @@ constexpr int64_t kFaceGoneDebounceUs = 2000000;  // 2s
 
 // Minimum free internal 8-bit SRAM required before initiating a speculative
 // preconnect (which deliberately does NOT drop incoming SSCMA event frames).
-// Grounded in observed Watcher budgets:
+// Grounded in Watcher configuration and observed budgets:
+//   - sdkconfig.defaults.esp32s3:11 enables CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
+//   - main/boards/sensecap-watcher/config.json:15,18 enable
+//     CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y and CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=128
+//   - TLS large buffers live primarily in PSRAM, not internal SRAM
 //   - ~8 KB worst-case internal-SRAM fallback per SSCMA cJSON event frame
 //     (sensecap_watcher.cc:244)
 //   - ~6 KB LwIP socket buffer overhead per connection
 //     (remote_display_http_server.cc:940)
-//   - ~18 KB headroom for TLS/FreeRTOS allocations without starving the system
-//   Total = 32 KB, matching the observed tight-load floor (~32 KB free in
-//   remote_display_http_server.cc:929). Needs real-device telemetry tuning.
-constexpr size_t kPreconnectMinFreeInternalSramBytes = 32 * 1024;
+//   - ~10 KB internal headroom (observed tight-load floor is ~32 KB free in
+//     remote_display_http_server.cc:929, so a 32 KB gate would rarely trigger)
+//   Total = 24 KB. Final threshold to be calibrated on physical hardware.
+constexpr size_t kPreconnectMinFreeInternalSramBytes = 24 * 1024;
+
+// Minimum continuously observed absence required before object detection may
+// re-arm speculative preconnect after a previous detection.
+constexpr int64_t kObjectPreconnectRearmAbsentUs = 10LL * 1000000;  // 10s
+// Maximum gap between consecutive no-target frames counted as continuous
+// observed absence. Larger gaps (e.g. inference paused or voice conversation)
+// restart the absence clock so silent pauses never count as target absence.
+constexpr int64_t kObjectAbsenceFrameGapResetUs = 2LL * 1000000;  // 2s
 
 struct PreconnectGateInput {
     bool is_idle = false;
@@ -150,9 +162,13 @@ inline bool IsHumanSemanticTarget(const char* label) {
     return label != nullptr && IsHumanSemanticTarget(std::string_view(label));
 }
 
-inline bool IsPreconnectAllowed(const PreconnectGateInput& gate) {
+inline bool ArePreconnectConditionsMet(const PreconnectGateInput& gate) {
     return gate.is_idle && !gate.single_shot_pending && !gate.capture_in_progress &&
-           !gate.inference_paused && gate.vision_mode_enabled &&
+           !gate.inference_paused && gate.vision_mode_enabled;
+}
+
+inline bool IsPreconnectAllowed(const PreconnectGateInput& gate) {
+    return ArePreconnectConditionsMet(gate) &&
            gate.free_internal_sram_bytes >= kPreconnectMinFreeInternalSramBytes;
 }
 
@@ -166,6 +182,50 @@ inline bool ShouldPreconnectOnObjectTransition(bool entered_validating,
 inline bool ShouldPreconnectOnFaceEdge(bool face_rising_edge, const PreconnectGateInput& gate) {
     return face_rising_edge && IsPreconnectAllowed(gate);
 }
+
+// Re-arm debounce for object-path speculative preconnect only (does NOT affect
+// IDLE/VALIDATING/COOLDOWN wake behavior). Armed at boot so the first target
+// appearance may preconnect immediately; after that, re-arming requires
+// observing continuous no-target frames spanning at least rearm_absent_us.
+// Frame-stream gaps larger than max_frame_gap_us (pause/conversation) reset the
+// absence timer and never count as observed absence.
+struct ObjectPreconnectArmer {
+    bool armed = true;
+    bool absence_active = false;
+    int64_t absence_start_us = 0;
+    int64_t last_no_target_us = 0;
+
+    bool OnFrame(bool is_object_detected, bool entered_validating, int64_t now_us,
+                 int64_t rearm_absent_us = kObjectPreconnectRearmAbsentUs,
+                 int64_t max_frame_gap_us = kObjectAbsenceFrameGapResetUs) {
+        if (is_object_detected) {
+            absence_active = false;
+            if (entered_validating && armed) {
+                armed = false;
+                return true;
+            }
+            return false;
+        }
+        if (!armed) {
+            if (!absence_active || (now_us - last_no_target_us) > max_frame_gap_us) {
+                absence_active = true;
+                absence_start_us = now_us;
+            } else if ((now_us - absence_start_us) >= rearm_absent_us) {
+                armed = true;
+                absence_active = false;
+            }
+            last_no_target_us = now_us;
+        }
+        return false;
+    }
+
+    void Reset() {
+        armed = true;
+        absence_active = false;
+        absence_start_us = 0;
+        last_no_target_us = 0;
+    }
+};
 
 // Tracks debounced face presence to emit a single rising edge per arrival.
 struct FacePresenceEdge {

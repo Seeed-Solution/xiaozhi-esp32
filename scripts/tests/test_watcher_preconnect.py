@@ -44,14 +44,11 @@ def extract_block(text: str, marker: str, occurrence: int = 0) -> str:
     raise ValueError(f"Unclosed block for marker: {marker!r}")
 
 
-def find_compiler(prefer_clang: bool = False):
+def find_compiler():
     candidates = []
     if "CXX" in os.environ:
         candidates.append(shlex.split(os.environ["CXX"]))
-    if prefer_clang:
-        candidates.extend([["clang++"], ["g++"], ["c++"]])
-    else:
-        candidates.extend([["g++"], ["clang++"], ["c++"]])
+    candidates.extend([["g++"], ["clang++"], ["c++"]])
     for cmd in candidates:
         if cmd and shutil.which(cmd[0]) is not None:
             return cmd
@@ -63,9 +60,8 @@ def compile_and_run(
     code: str,
     extra_flags=(),
     env_overrides=None,
-    prefer_clang: bool = False,
 ):
-    compiler = find_compiler(prefer_clang=prefer_clang)
+    compiler = find_compiler()
     with tempfile.TemporaryDirectory() as directory:
         src = Path(directory) / "test.cc"
         exe = Path(directory) / "test_bin"
@@ -129,7 +125,14 @@ def build_common_stubs(policy_code: str) -> str:
 #include <vector>
 
 #define TAG "Test"
-#define ESP_LOGI(...) ((void)0)
+static std::mutex g_log_mutex;
+static std::vector<std::string> g_info_logs;
+#define ESP_LOGI(tag, fmt, ...) do {{ \\
+    char _buf[256]; \\
+    std::snprintf(_buf, sizeof(_buf), fmt, ##__VA_ARGS__); \\
+    std::lock_guard<std::mutex> _lk(g_log_mutex); \\
+    g_info_logs.emplace_back(_buf); \\
+}} while (0)
 #define ESP_LOGW(...) ((void)0)
 #define ESP_LOGE(...) ((void)0)
 #define ESP_LOGD(...) ((void)0)
@@ -293,6 +296,7 @@ struct SscmaCamera {{
     std::atomic<bool> single_shot_pending_{{false}};
     std::atomic<bool> capture_in_progress_{{false}};
     std::atomic<bool> inference_paused_{{false}};
+    watcher_preconnect::ObjectPreconnectArmer object_preconnect_armer_;
     ModelStub* model = nullptr;
     int model_class_cnt = 0;
 
@@ -320,6 +324,10 @@ static void ResetGlobals() {{
     g_preconnect_calls = 0;
     g_wake_calls = 0;
     g_drop_events_calls = 0;
+    {{
+        std::lock_guard<std::mutex> _lk(g_log_mutex);
+        g_info_logs.clear();
+    }}
     g_on_preconnect = nullptr;
     g_free_internal_sram.store(64 * 1024);
     g_now_us.store(1000000);
@@ -375,10 +383,26 @@ int main() {{
         assert(!RunObjectFrame(&cam, true, 0));
         assert(g_preconnect_calls == 1);
 
-        // Leave past debounce -> back to IDLE; return -> retriggers once
+        // Leave past debounce -> back to IDLE; return after only 1.3s absent (< 10s re-arm)
+        // -> enters VALIDATING again (normal wake unaffected) but must NOT re-preconnect.
         g_now_us.fetch_add(1100000);
         assert(!RunObjectFrame(&cam, false, 0));
         assert(cam.detection_state == SscmaCamera::IDLE);
+        g_now_us.fetch_add(200000);
+        assert(!RunObjectFrame(&cam, true, 0));
+        assert(cam.detection_state == SscmaCamera::VALIDATING);
+        assert(g_preconnect_calls == 1);
+
+        // Continuously observed no-target frames spanning >= 10s -> re-arms and retriggers once
+        for (int i = 0; i < 20; ++i) {{
+            g_now_us.fetch_add(500000);
+            assert(!RunObjectFrame(&cam, false, 0));
+        }}
+        assert(cam.detection_state == SscmaCamera::IDLE);
+        assert(!cam.object_preconnect_armer_.armed);  // 9.5s elapsed since first no-target frame
+        g_now_us.fetch_add(500000);
+        assert(!RunObjectFrame(&cam, false, 0));
+        assert(cam.object_preconnect_armer_.armed);   // 10.0s elapsed
         g_now_us.fetch_add(200000);
         assert(!RunObjectFrame(&cam, true, 0));
         assert(g_preconnect_calls == 2);
@@ -391,23 +415,124 @@ int main() {{
         assert(g_preconnect_calls == 2);
 
         // Non-human target ("cat"), out-of-bounds target, and null model -> never trigger
-        cam.detection_state = SscmaCamera::IDLE;
-        assert(!RunObjectFrame(&cam, true, 1));
-        assert(g_preconnect_calls == 2);
-        cam.detection_state = SscmaCamera::IDLE;
-        assert(!RunObjectFrame(&cam, true, -1));
-        assert(g_preconnect_calls == 2);
-        cam.detection_state = SscmaCamera::IDLE;
-        assert(!RunObjectFrame(&cam, true, 5));
-        assert(g_preconnect_calls == 2);
-        cam.detection_state = SscmaCamera::IDLE;
-        cam.model = nullptr;
+        auto check_invalid_target = [&](ModelStub* m, int cnt, int target) {{
+            cam.model = m;
+            cam.model_class_cnt = cnt;
+            cam.detection_state = SscmaCamera::IDLE;
+            cam.object_preconnect_armer_.Reset();
+            assert(!RunObjectFrame(&cam, true, target));
+            assert(g_preconnect_calls == 2);
+        }};
+        check_invalid_target(&model, 2, 1);
+        check_invalid_target(&model, 2, -1);
+        check_invalid_target(&model, 2, 5);
+        check_invalid_target(nullptr, 0, 0);
+    }}
+
+    // 2b. Object path jitter: present 1.5s / absent 1.5s alternating for > 2 min (150s)
+    //     -> preconnects ONLY ONCE, never spams reconnects.
+    {{
+        ResetGlobals();
+        ModelStub model;
+        model.classes[0] = "person";
+        SscmaCamera cam;
+        cam.model = &model;
+        cam.model_class_cnt = 1;
+
+        for (int cycle = 0; cycle < 50; ++cycle) {{  // 50 * 3s = 150s (> 2 min)
+            // Present for 1.5s (3 frames at 500ms)
+            for (int f = 0; f < 3; ++f) {{
+                assert(!RunObjectFrame(&cam, true, 0));
+                g_now_us.fetch_add(500000);
+            }}
+            // Absent for 1.5s (3 frames at 500ms; enough to return to IDLE after 1s debounce)
+            for (int f = 0; f < 3; ++f) {{
+                assert(!RunObjectFrame(&cam, false, 0));
+                g_now_us.fetch_add(500000);
+            }}
+            assert(cam.detection_state == SscmaCamera::IDLE);
+        }}
+        assert(g_preconnect_calls == 1);
+
+        // Now target stays absent for 10s of continuous observed frames -> re-arms!
+        for (int f = 0; f < 21; ++f) {{  // 20 * 500ms = 10s
+            assert(!RunObjectFrame(&cam, false, 0));
+            g_now_us.fetch_add(500000);
+        }}
+        assert(cam.object_preconnect_armer_.armed);
         assert(!RunObjectFrame(&cam, true, 0));
         assert(g_preconnect_calls == 2);
     }}
 
-    // 3. Object path gating: non-Idle, single_shot, capture, paused, mode off, low SRAM
+    // 2c. Object path: 60s inference pause (no frames) must NOT count as absence!
     {{
+        ResetGlobals();
+        ModelStub model;
+        model.classes[0] = "person";
+        SscmaCamera cam;
+        cam.model = &model;
+        cam.model_class_cnt = 1;
+
+        // First appearance fires preconnect #1
+        assert(!RunObjectFrame(&cam, true, 0));
+        assert(g_preconnect_calls == 1);
+
+        // Inference pauses for 60s with NO frames; same target is still there on resume
+        g_now_us.fetch_add(60LL * 1000000);
+        cam.detection_state = SscmaCamera::IDLE;
+        assert(!RunObjectFrame(&cam, true, 0));
+        assert(g_preconnect_calls == 1);
+
+        // Even with one no-target frame BEFORE a 60s silent pause and one AFTER,
+        // the silent pause must NOT credit 60s toward the 10s absence timer.
+        g_now_us.fetch_add(500000);
+        assert(!RunObjectFrame(&cam, false, 0));
+        g_now_us.fetch_add(60LL * 1000000);
+        assert(!RunObjectFrame(&cam, false, 0));
+        assert(!cam.object_preconnect_armer_.armed);
+        cam.detection_state = SscmaCamera::IDLE;
+        assert(!RunObjectFrame(&cam, true, 0));
+        assert(g_preconnect_calls == 1);
+
+        // After resuming, observing >= 10s of continuous no-target frames re-arms once
+        for (int f = 0; f < 21; ++f) {{
+            g_now_us.fetch_add(500000);
+            assert(!RunObjectFrame(&cam, false, 0));
+        }}
+        cam.detection_state = SscmaCamera::IDLE;
+        assert(!RunObjectFrame(&cam, true, 0));
+        assert(g_preconnect_calls == 2);
+    }}
+
+    // 2d. Normal wake timing unaffected when preconnect is suppressed by re-arm debounce
+    {{
+        ResetGlobals();
+        ModelStub model;
+        model.classes[0] = "person";
+        SscmaCamera cam;
+        cam.model = &model;
+        cam.model_class_cnt = 1;
+
+        assert(!RunObjectFrame(&cam, true, 0));
+        assert(g_preconnect_calls == 1);
+        g_now_us.fetch_add(1500000);
+        assert(!RunObjectFrame(&cam, false, 0));
+        g_now_us.fetch_add(1500000);
+        assert(!RunObjectFrame(&cam, false, 0));
+        assert(cam.detection_state == SscmaCamera::IDLE);
+
+        // Returns after only 3s absent: no preconnect, but still wakes at 3s duration
+        g_now_us.fetch_add(200000);
+        assert(!RunObjectFrame(&cam, true, 0));
+        assert(g_preconnect_calls == 1);
+        g_now_us.fetch_add(3000000);
+        assert(RunObjectFrame(&cam, true, 0));
+        assert(g_preconnect_calls == 1);
+    }}
+
+    // 3. Object path gating: non-Idle, single_shot, capture, paused, mode off, low SRAM (24KB)
+    {{
+        assert(watcher_preconnect::kPreconnectMinFreeInternalSramBytes == 24 * 1024);
         ModelStub model;
         model.classes[0] = "face";
 
@@ -429,18 +554,34 @@ int main() {{
         check_blocked([](SscmaCamera& c) {{ c.capture_in_progress_.store(true); }});
         check_blocked([](SscmaCamera& c) {{ c.inference_paused_.store(true); }});
         check_blocked([](SscmaCamera& c) {{ c.inference_en.store(0); }});
-        check_blocked([](SscmaCamera&) {{
-            g_free_internal_sram.store(watcher_preconnect::kPreconnectMinFreeInternalSramBytes - 1);
-        }});
 
-        // Exact SRAM threshold passes
+        // 23 KB blocked and logs once with actual free & threshold
+        check_blocked([](SscmaCamera&) {{ g_free_internal_sram.store(23 * 1024); }});
+        {{
+            int skip_logs = 0;
+            for (const auto& line : g_info_logs) {{
+                if (line.find("Skip object preconnect: low internal SRAM") != std::string::npos) {{
+                    assert(line.find("23552") != std::string::npos);
+                    assert(line.find("24576") != std::string::npos);
+                    ++skip_logs;
+                }}
+            }}
+            assert(skip_logs == 1);
+        }}
+
+        // 24 KB - 1 blocked; exact 24 KB triggers
+        check_blocked([](SscmaCamera&) {{ g_free_internal_sram.store(24 * 1024 - 1); }});
+
         ResetGlobals();
         SscmaCamera cam;
         cam.model = &model;
         cam.model_class_cnt = 1;
-        g_free_internal_sram.store(watcher_preconnect::kPreconnectMinFreeInternalSramBytes);
+        g_free_internal_sram.store(24 * 1024);
         RunObjectFrame(&cam, true, 0);
         assert(g_preconnect_calls == 1);
+        for (const auto& line : g_info_logs) {{
+            assert(line.find("Skip object preconnect") == std::string::npos);
+        }}
     }}
 
     // 4. Face path: rising edge once, stay past 30s no retrigger, single miss debounced,
@@ -523,8 +664,29 @@ int main() {{
         check_face_blocked([](SscmaCamera& c, FaceRecognition&) {{ c.inference_paused_.store(true); }});
         check_face_blocked([](SscmaCamera& c, FaceRecognition&) {{ c.face_recognition_en_.store(false); }});
         check_face_blocked([](SscmaCamera&, FaceRecognition&) {{
-            g_free_internal_sram.store(watcher_preconnect::kPreconnectMinFreeInternalSramBytes - 1);
+            g_free_internal_sram.store(23 * 1024);
         }});
+        {{
+            int skip_logs = 0;
+            for (const auto& line : g_info_logs) {{
+                if (line.find("Skip face preconnect: low internal SRAM") != std::string::npos) {{
+                    assert(line.find("23552") != std::string::npos);
+                    assert(line.find("24576") != std::string::npos);
+                    ++skip_logs;
+                }}
+            }}
+            assert(skip_logs == 1);
+        }}
+
+        ResetGlobals();
+        SscmaCamera cam;
+        FaceRecognition rec;
+        g_free_internal_sram.store(24 * 1024);
+        RunFaceFrame(&cam, rec, 1);
+        assert(g_preconnect_calls == 1);
+        for (const auto& line : g_info_logs) {{
+            assert(line.find("Skip face preconnect") == std::string::npos);
+        }}
     }}
 
     // 6. Multi-threaded TSan stress on FaceRecognition + reverse-lock callback
@@ -613,6 +775,11 @@ struct Application {{
     DeviceState GetDeviceState() const {{ return state.load(std::memory_order_acquire); }}
     AudioStub& GetAudioService() {{ return audio; }}
     void Schedule(std::function<void()> fn) {{ scheduled = std::move(fn); }}
+    void RunScheduled() {{
+        auto fn = std::move(scheduled);
+        scheduled = nullptr;
+        if (fn) fn();
+    }}
     void ToggleChatState() {{ ++toggle_calls; }}
 }};
 
@@ -658,7 +825,7 @@ int main() {{
         StepWatchdog(listening_since, pending, active);
         assert(pending.load());
         assert(app.scheduled);
-        app.scheduled();
+        app.RunScheduled();
         assert(app.toggle_calls == 1);
     }}
 
@@ -682,7 +849,7 @@ int main() {{
 
         // Async tool starts before main loop runs the queued lambda
         mcp.async_in_flight.store(true);
-        app.scheduled();
+        app.RunScheduled();
         assert(app.toggle_calls == 0);
         assert(!pending.load());
         assert(active.load());
@@ -699,7 +866,7 @@ int main() {{
         g_now_us.store(22000000);
         StepWatchdog(listening_since, pending, active);
         assert(app.scheduled);
-        app.scheduled();
+        app.RunScheduled();
         assert(app.toggle_calls == 1);
     }}
 
@@ -707,6 +874,7 @@ int main() {{
     {{
         app.state.store(kDeviceStateListening);
         app.toggle_calls = 0;
+        app.scheduled = nullptr;
         int64_t listening_since = 1000000;
         std::atomic<bool> pending{{false}};
         std::atomic<bool> active{{false}};
@@ -720,13 +888,10 @@ int main() {{
         while (!stop.load(std::memory_order_acquire)) {{
             g_now_us.fetch_add(1000000, std::memory_order_relaxed);
             StepWatchdog(listening_since, pending, active);
-            if (app.scheduled) {{
-                auto fn = std::move(app.scheduled);
-                app.scheduled = nullptr;
-                fn();
-            }}
+            app.RunScheduled();
         }}
         worker.join();
+        app.scheduled = nullptr;
     }}
 
     std::puts("WATCHDOG_OK");
@@ -1259,9 +1424,9 @@ class WatcherPreconnectAsyncTests(unittest.TestCase):
 
     def test_concurrency_tsan(self):
         tsan_flags = ("-fsanitize=thread",)
-        compile_and_run(self, build_preconnect_driver(), extra_flags=tsan_flags, prefer_clang=True)
-        compile_and_run(self, build_watchdog_driver(), extra_flags=tsan_flags, prefer_clang=True)
-        compile_and_run(self, build_camera_async_driver(), extra_flags=tsan_flags, prefer_clang=True)
+        compile_and_run(self, build_preconnect_driver(), extra_flags=tsan_flags)
+        compile_and_run(self, build_watchdog_driver(), extra_flags=tsan_flags)
+        compile_and_run(self, build_camera_async_driver(), extra_flags=tsan_flags)
 
 
 if __name__ == "__main__":

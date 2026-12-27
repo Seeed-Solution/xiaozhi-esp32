@@ -161,19 +161,27 @@ SscmaCamera::SscmaCamera(esp_io_expander_handle_t io_exp_handle) {
                     if (face_count > 0) {
                         const bool face_rising_edge = face_rec.NotifyFacePresent();
                         if (face_rising_edge) {
-                            const watcher_preconnect::PreconnectGateInput gate = {
+                            watcher_preconnect::PreconnectGateInput gate = {
                                 .is_idle = (Application::GetInstance().GetDeviceState() ==
                                             kDeviceStateIdle),
                                 .single_shot_pending = self->single_shot_pending_.load(),
                                 .capture_in_progress = self->capture_in_progress_.load(),
                                 .inference_paused = self->inference_paused_.load(),
                                 .vision_mode_enabled = self->face_recognition_en_.load(),
-                                .free_internal_sram_bytes =
-                                    heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                                .free_internal_sram_bytes = 0,
                             };
-                            if (watcher_preconnect::ShouldPreconnectOnFaceEdge(face_rising_edge,
-                                                                               gate)) {
-                                Application::GetInstance().PreconnectAudioChannel();
+                            if (watcher_preconnect::ArePreconnectConditionsMet(gate)) {
+                                gate.free_internal_sram_bytes =
+                                    heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+                                if (watcher_preconnect::ShouldPreconnectOnFaceEdge(face_rising_edge,
+                                                                                   gate)) {
+                                    Application::GetInstance().PreconnectAudioChannel();
+                                } else {
+                                    ESP_LOGI(
+                                        TAG, "Skip face preconnect: low internal SRAM (%zu < %zu)",
+                                        gate.free_internal_sram_bytes,
+                                        watcher_preconnect::kPreconnectMinFreeInternalSramBytes);
+                                }
                             }
                         }
                         for (int i = 0; i < face_count; i++) {
@@ -390,25 +398,35 @@ SscmaCamera::SscmaCamera(esp_io_expander_handle_t io_exp_handle) {
                         break;
                 }
 
-                if (object_started_validating) {
+                const bool object_preconnect_armed = self->object_preconnect_armer_.OnFrame(
+                    is_object_detected, object_started_validating, cur_tm);
+                if (object_started_validating && object_preconnect_armed) {
                     const char* target_class_name = nullptr;
                     if (self->model != nullptr && detect_target >= 0 &&
                         detect_target < self->model_class_cnt) {
                         target_class_name = self->model->classes[detect_target];
                     }
-                    const watcher_preconnect::PreconnectGateInput gate = {
+                    watcher_preconnect::PreconnectGateInput gate = {
                         .is_idle =
                             (Application::GetInstance().GetDeviceState() == kDeviceStateIdle),
                         .single_shot_pending = self->single_shot_pending_.load(),
                         .capture_in_progress = self->capture_in_progress_.load(),
                         .inference_paused = self->inference_paused_.load(),
                         .vision_mode_enabled = (self->inference_en.load() != 0),
-                        .free_internal_sram_bytes =
-                            heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                        .free_internal_sram_bytes = 0,
                     };
-                    if (watcher_preconnect::ShouldPreconnectOnObjectTransition(
-                            object_started_validating, target_class_name, gate)) {
-                        Application::GetInstance().PreconnectAudioChannel();
+                    if (watcher_preconnect::IsHumanSemanticTarget(target_class_name) &&
+                        watcher_preconnect::ArePreconnectConditionsMet(gate)) {
+                        gate.free_internal_sram_bytes =
+                            heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+                        if (watcher_preconnect::ShouldPreconnectOnObjectTransition(
+                                object_started_validating, target_class_name, gate)) {
+                            Application::GetInstance().PreconnectAudioChannel();
+                        } else {
+                            ESP_LOGI(TAG, "Skip object preconnect: low internal SRAM (%zu < %zu)",
+                                     gate.free_internal_sram_bytes,
+                                     watcher_preconnect::kPreconnectMinFreeInternalSramBytes);
+                        }
                     }
                 }
 

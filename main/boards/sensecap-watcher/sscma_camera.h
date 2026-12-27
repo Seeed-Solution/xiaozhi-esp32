@@ -60,7 +60,8 @@ private:
     int64_t state_start_time = 0;
     bool need_start_cooldown = false; // 是否需要开始冷却期
     int64_t last_detected_time = 0; // 验证期间最后一次检测到物体的时间
-    
+    watcher_preconnect::ObjectPreconnectArmer object_preconnect_armer_;
+
     std::atomic<int> detect_target{0};
     std::atomic<int> detect_threshold{75};
     std::atomic<int> detect_duration_sec{3}; // 检测持续时间3秒，确认人员持续存在
