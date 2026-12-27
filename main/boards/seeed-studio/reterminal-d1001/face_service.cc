@@ -1,6 +1,7 @@
 #include "face_service.h"
 
 #include <cstring>
+#include <memory>
 
 #include "application.h"
 #include "board.h"
@@ -253,8 +254,8 @@ bool FaceService::RecognizeOnce(std::vector<FaceHit>& hits, std::string* error) 
     {
         std::lock_guard<std::mutex> lock(mutex_);
         last_result_ = std::move(summary);
+        last_ts_ms_ = esp_timer_get_time() / 1000;
     }
-    last_ts_ms_ = esp_timer_get_time() / 1000;
     return true;
 }
 
@@ -381,6 +382,7 @@ bool FaceService::DetectFaceLocal() {
 
 void FaceService::WatchLoop() {
     DetectState state = DetectState::kIdle;
+    FacePreconnectGate preconnect_gate;
     int64_t state_start_us = 0;
     int64_t last_hit_us = 0;
     int64_t last_recog_us = 0;
@@ -390,6 +392,7 @@ void FaceService::WatchLoop() {
         int mode = mode_.load();
         if (mode == 0) {
             state = DetectState::kIdle;
+            preconnect_gate.Reset();
             continue;
         }
         if (mode == 2 || mode == 3) {
@@ -416,6 +419,14 @@ void FaceService::WatchLoop() {
         // face; mode 2 only forwards to the remote recognizer when a face is
         // actually present, and wakes on known identities.
         bool face_present = DetectFaceLocal();
+        // Re-read mode and device state after local detection completes:
+        // either may have changed while esp-dl was running. Preconnect runs
+        // before RecognizeOnce() so audio channel setup overlaps remote HTTP.
+        if (preconnect_gate.ShouldPreconnect(face_present, mode_.load(),
+                                             app.GetDeviceState() == kDeviceStateIdle,
+                                             state == DetectState::kIdle, esp_timer_get_time())) {
+            app.PreconnectAudioChannel();
+        }
         bool hit = false;
         std::string names = "人脸";
         if (face_present) {
@@ -554,10 +565,12 @@ int FaceService::ToggleMode() {
 std::string FaceService::StatusJson() {
     std::string endpoint;
     std::string last_result;
+    int64_t last_ts_ms = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         endpoint = endpoint_;
         last_result = last_result_;
+        last_ts_ms = last_ts_ms_.load();
     }
     cJSON* root = cJSON_CreateObject();
     if (root == nullptr) {
@@ -575,7 +588,7 @@ std::string FaceService::StatusJson() {
     cJSON_AddNumberToObject(root, "det_thr0", det_thr0_.load());
     cJSON_AddNumberToObject(root, "det_thr1", det_thr1_.load());
     cJSON_AddRawToObject(root, "last", last_result.empty() ? "[]" : last_result.c_str());
-    cJSON_AddNumberToObject(root, "last_ts_ms", static_cast<double>(last_ts_ms_.load()));
+    cJSON_AddNumberToObject(root, "last_ts_ms", static_cast<double>(last_ts_ms));
     char* printed = cJSON_PrintUnformatted(root);
     std::string json = printed != nullptr ? printed : "{}";
     if (printed != nullptr) {
@@ -629,7 +642,7 @@ bool FaceService::ApplyConfigJson(const std::string& body, std::string* error) {
 void FaceService::RegisterMcpTools() {
     auto& mcp_server = McpServer::GetInstance();
 
-    mcp_server.AddTool(
+    auto verify_tool = std::make_unique<McpTool>(
         "self.face.verify",
         "识别当前镜头前的人脸并返回身份列表。用于需要确认操作者身份的任务鉴权：\n"
         "在执行敏感操作前调用，根据返回的 name/score 判断当前操作者是否有权限。\n"
@@ -664,6 +677,8 @@ void FaceService::RegisterMcpTools() {
             cJSON_Delete(root);
             return result;
         });
+    verify_tool->set_async(true);
+    mcp_server.AddTool(std::move(verify_tool));
 
     mcp_server.AddTool(
         "self.face.param_get",
