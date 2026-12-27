@@ -58,8 +58,14 @@ class McpServerTest(unittest.TestCase):
                     void SendMcpMessage(const std::string& payload) {
                         std::cout << "default\t" << payload << '\n';
                     }
+                    bool IsAudioChannelOpened() const { return false; }
+                    uint32_t GetAudioSessionGeneration() const { return 0; }
                     void Reboot() { std::abort(); }
                     bool UpgradeFirmware(const std::string&) { std::abort(); }
+                };
+                class TaskPriorityReset {
+                public:
+                    explicit TaskPriorityReset(int) {}
                 };
                 class Settings {
                 public:
@@ -88,7 +94,34 @@ class McpServerTest(unittest.TestCase):
             "esp_log.h": "\n".join(
                 f"#define ESP_LOG{level}(...) ((void)0)" for level in "EWID"
             ),
-            "esp_heap_caps.h": "",
+            "esp_heap_caps.h": r'''
+                #pragma once
+                #include <cstddef>
+                #include <cstdint>
+                #define MALLOC_CAP_INTERNAL (1u << 0)
+                #define MALLOC_CAP_8BIT (1u << 1)
+                inline size_t heap_caps_get_largest_free_block(uint32_t) { return 64 * 1024; }
+                inline size_t heap_caps_get_free_size(uint32_t) { return 128 * 1024; }
+            ''',
+            "freertos/FreeRTOS.h": r'''
+                #pragma once
+                #include <cstdint>
+                using BaseType_t = int;
+                using UBaseType_t = unsigned int;
+                using TaskHandle_t = void*;
+                using TaskFunction_t = void (*)(void*);
+                constexpr BaseType_t pdPASS = 1;
+            ''',
+            "freertos/task.h": r'''
+                #pragma once
+                #include "freertos/FreeRTOS.h"
+                #include <cstdlib>
+                inline BaseType_t xTaskCreate(TaskFunction_t, const char*, uint32_t, void*,
+                                              UBaseType_t, TaskHandle_t*) {
+                    std::abort();
+                }
+                inline void vTaskDelete(TaskHandle_t) { std::abort(); }
+            ''',
             "nvs.h": r'''
                 #pragma once
                 #include "esp_err.h"
@@ -230,7 +263,9 @@ class McpServerTest(unittest.TestCase):
             "lvgl_theme.h": "",
         }
         for name, contents in stubs.items():
-            (build / name).write_text(textwrap.dedent(contents), encoding="utf-8")
+            path = build / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(textwrap.dedent(contents), encoding="utf-8")
         driver = build / "driver.cc"
         driver.write_text(textwrap.dedent(r'''
             #include "mcp_server.h"

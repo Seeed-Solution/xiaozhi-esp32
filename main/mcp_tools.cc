@@ -295,34 +295,39 @@ void McpServer::AddCommonTools() {
 
     auto camera = board.GetCamera();
     if (camera) {
-        AddTool("self.camera.take_photo",
-                "Always remember you have a camera. If the user asks you to see something, use "
-                "this tool to take a photo and then explain it.\n"
-                "Args:\n"
-                "  `question`: The question that you want to ask about the photo.\n"
-                "Return:\n"
-                "  A JSON object that provides the photo information.",
-                PropertyList({Property("question", kPropertyTypeString)}),
-                [](const PropertyList& properties, const McpRequestContext& context) -> ToolResult {
-                    auto camera = Board::GetInstance().GetCamera();
-                    if (camera == nullptr) {
-                        return std::unexpected("Camera unavailable");
-                    }
-                    // Lower the priority to do the camera capture
-                    TaskPriorityReset priority_reset(1);
+        auto take_photo = std::make_unique<McpTool>(
+            "self.camera.take_photo",
+            "Always remember you have a camera. If the user asks you to see something, use "
+            "this tool to take a photo and then explain it.\n"
+            "Args:\n"
+            "  `question`: The question that you want to ask about the photo.\n"
+            "Return:\n"
+            "  A JSON object that provides the photo information.",
+            PropertyList({Property("question", kPropertyTypeString)}),
+            [](const PropertyList& properties, const McpRequestContext& context) -> ToolResult {
+                auto camera = Board::GetInstance().GetCamera();
+                if (camera == nullptr) {
+                    return std::unexpected("Camera unavailable");
+                }
+                // Lower the priority to do the camera capture
+                TaskPriorityReset priority_reset(1);
 
-                    if (!camera->Capture()) {
-                        return std::unexpected("Failed to capture photo");
-                    }
-                    auto question = properties["question"].value<std::string>();
-                    auto result = context.vision ? camera->Explain(question, context.vision->url,
-                                                                   context.vision->token)
-                                                 : camera->Explain(question);
-                    if (!result) {
-                        return std::unexpected(std::move(result.error()));
-                    }
-                    return std::move(*result);
-                });
+                if (!camera->Capture()) {
+                    return std::unexpected("Failed to capture photo");
+                }
+                auto question = properties["question"].value<std::string>();
+                auto result = context.vision ? camera->Explain(question, context.vision->url,
+                                                               context.vision->token)
+                                             : camera->Explain(question);
+                if (!result) {
+                    return std::unexpected(std::move(result.error()));
+                }
+                return std::move(*result);
+            });
+        if (camera->SupportsBackgroundCapture()) {
+            take_photo->set_async(true);
+        }
+        AddTool(std::move(take_photo));
     }
 #endif
 

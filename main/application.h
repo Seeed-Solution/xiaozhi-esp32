@@ -122,7 +122,11 @@ public:
     void WakeWordInvoke(const std::string& wake_word);
     bool UpgradeFirmware(const std::string& url, const std::string& version = "");
     bool CanEnterSleepMode();
-    void SendMcpMessage(const std::string& payload);
+    bool IsAudioChannelOpened() const { return protocol_ && protocol_->IsAudioChannelOpened(); }
+    uint32_t GetAudioSessionGeneration() const {
+        return audio_session_generation_.load(std::memory_order_acquire);
+    }
+    void SendMcpMessage(std::string payload);
     void RegisterMcpBroadcastCallback(std::function<void(const std::string&)> callback);
     void SetAecMode(AecMode mode);
     AecMode GetAecMode() const { return aec_mode_; }
@@ -172,6 +176,7 @@ private:
     };
 
     static constexpr int64_t kPreconnectCooldownUs = 5 * 1000 * 1000;
+    static constexpr int64_t kPreconnectFailureBackoffUs = 60 * 1000 * 1000;
     static constexpr int64_t kPreconnectIdleTimeoutUs = 30 * 1000 * 1000;
 
     bool has_server_time_ = false;
@@ -180,7 +185,8 @@ private:
     int64_t preconnect_opened_us_ = 0;
     std::atomic<bool> preconnect_pending_{false};
     std::atomic<bool> preconnect_in_progress_{false};
-    std::atomic<int64_t> last_preconnect_us_{0};
+    std::atomic<int64_t> preconnect_next_allowed_us_{0};
+    std::atomic<uint32_t> audio_session_generation_{0};
     TurnLatencyMetrics turn_metrics_;
     bool startup_completed_ = false;
     bool pending_startup_wake_word_hint_ = false;

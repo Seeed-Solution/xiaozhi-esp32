@@ -796,6 +796,7 @@ int main() {{
         app_cc = (ROOT / 'main/application.cc').read_text(encoding='utf8')
         preconnect_fn = block(app_cc, 'void Application::PreconnectAudioChannel()')
         handle_preconnect_fn = block(app_cc, 'void Application::HandlePreconnectAudioChannel()')
+        connect_fn = block(app_cc, 'void Application::HandleNetworkConnectedEvent()')
         disconnect_fn = block(app_cc, 'void Application::HandleNetworkDisconnectedEvent()')
         idle_timeout_block = block(
             app_cc,
@@ -816,6 +817,12 @@ int main() {{
 
 int64_t g_now_us = 1'000'000;
 int64_t esp_timer_get_time() {{ return g_now_us; }}
+
+using TaskHandle_t = void*;
+inline int xTaskCreate(void (*)(void*), const char*, unsigned, void*, unsigned, TaskHandle_t*) {{
+    return 1;
+}}
+inline void vTaskDelete(TaskHandle_t) {{}}
 
 enum DeviceState {{
     kDeviceStateUnknown,
@@ -865,6 +872,7 @@ struct Protocol {{
 
 struct Application {{
     static constexpr int64_t kPreconnectCooldownUs = 5 * 1000 * 1000;
+    static constexpr int64_t kPreconnectFailureBackoffUs = 60 * 1000 * 1000;
     static constexpr int64_t kPreconnectIdleTimeoutUs = 30 * 1000 * 1000;
 
     DeviceState state_ = kDeviceStateIdle;
@@ -873,11 +881,14 @@ struct Application {{
     int64_t preconnect_opened_us_ = 0;
     std::atomic<bool> preconnect_pending_{{false}};
     std::atomic<bool> preconnect_in_progress_{{false}};
-    std::atomic<int64_t> last_preconnect_us_{{0}};
+    std::atomic<int64_t> preconnect_next_allowed_us_{{0}};
+    TaskHandle_t activation_task_handle_ = nullptr;
     std::unique_ptr<Protocol> protocol_;
     std::deque<std::function<void()>> scheduled_;
 
     DeviceState GetDeviceState() const {{ return state_; }}
+    bool SetDeviceState(DeviceState s) {{ state_ = s; return true; }}
+    void ActivationTask() {{}}
     void StopNotification() {{}}
     void Schedule(std::function<void()>&& cb) {{ scheduled_.push_back(std::move(cb)); }}
     void Drain() {{
@@ -890,12 +901,14 @@ struct Application {{
 
     void PreconnectAudioChannel();
     void HandlePreconnectAudioChannel();
+    void HandleNetworkConnectedEvent();
     void HandleNetworkDisconnectedEvent();
     void CheckIdleTimeout() {{ {idle_timeout_block} }}
 }};
 
 {preconnect_fn}
 {handle_preconnect_fn}
+{connect_fn}
 {disconnect_fn}
 
 int main() {{
@@ -951,17 +964,17 @@ int main() {{
     app.CheckIdleTimeout();
     assert(!app.protocol_->opened && !app.preconnected_idle_channel_ && app.protocol_->close_calls == 1);
 
-    // 6. Cooldown (5s) blocks rapid retries after previous attempt.
+    // 6. Cooldown (5s) blocks rapid retries after previous successful attempt.
     app.PreconnectAudioChannel();
     app.Drain();
-    assert(app.protocol_->open_calls == 2);  // >30s elapsed since last_preconnect_us_
+    assert(app.protocol_->open_calls == 2);  // >30s elapsed since prior success
     app.protocol_->opened = false;
     g_now_us += 2'000'000;  // +2s < 5s cooldown
     app.PreconnectAudioChannel();
     assert(app.scheduled_.empty());
     assert(app.protocol_->open_calls == 2);
 
-    // 7. After 5s cooldown, failed open still arms 5s cooldown and keeps state Idle.
+    // 7. After 5s cooldown, failed open arms 60s backoff and keeps state Idle.
     g_now_us += 4'000'000;  // total +6s >= 5s
     app.protocol_->open_succeeds = false;
     app.PreconnectAudioChannel();
@@ -969,21 +982,51 @@ int main() {{
     assert(app.protocol_->open_calls == 3);
     assert(!app.protocol_->opened);
     assert(app.GetDeviceState() == kDeviceStateIdle);
-    g_now_us += 4'000'000;  // +4s < 5s
+    g_now_us += 5'000'000;  // +5s < 60s failure backoff
+    app.PreconnectAudioChannel();
+    assert(app.scheduled_.empty());
+    g_now_us += 54'000'000;  // +59s < 60s failure backoff
     app.PreconnectAudioChannel();
     assert(app.scheduled_.empty());
 
-    // 8. Network disconnect closes an open preconnected channel even in Idle.
-    g_now_us += 2'000'000;  // total +6s >= 5s
+    // 8. After full 60s backoff, retry is allowed and success restores 5s cooldown.
+    g_now_us += 1'000'000;  // +60s >= 60s
     app.protocol_->open_succeeds = true;
     app.PreconnectAudioChannel();
     app.Drain();
+    assert(app.protocol_->open_calls == 4);
     assert(app.protocol_->opened && app.preconnected_idle_channel_);
+    app.protocol_->opened = false;
+    g_now_us += 5'000'000;  // +5s: normal cooldown after success
+    app.PreconnectAudioChannel();
+    app.Drain();
+    assert(app.protocol_->open_calls == 5);
+    assert(app.protocol_->opened && app.preconnected_idle_channel_);
+
+    // 9. Network disconnect closes open channel; failed attempt's 60s backoff is cleared on reconnect.
     app.HandleNetworkDisconnectedEvent();
     assert(!app.network_connected_);
     assert(!app.protocol_->opened);
     assert(!app.preconnected_idle_channel_);
     assert(app.protocol_->close_calls == 2);
+
+    app.HandleNetworkConnectedEvent();
+    assert(app.network_connected_);
+    app.protocol_->open_succeeds = false;
+    app.PreconnectAudioChannel();
+    app.Drain();
+    assert(app.protocol_->open_calls == 6);
+    g_now_us += 1'000'000;  // +1s < 60s backoff
+    app.PreconnectAudioChannel();
+    assert(app.scheduled_.empty());
+
+    // Reconnect clears the 60s failure backoff immediately.
+    app.HandleNetworkConnectedEvent();
+    app.protocol_->open_succeeds = true;
+    app.PreconnectAudioChannel();
+    app.Drain();
+    assert(app.protocol_->open_calls == 7);
+    assert(app.protocol_->opened && app.preconnected_idle_channel_);
     return 0;
 }}
 """
