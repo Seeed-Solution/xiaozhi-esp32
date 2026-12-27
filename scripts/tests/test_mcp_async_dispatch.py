@@ -1277,6 +1277,20 @@ class McpAsyncDispatchTests(unittest.TestCase):
         app_cc = (ROOT / "main/application.cc").read_text(encoding="utf-8")
         with tempfile.TemporaryDirectory() as tmp:
             build = Path(tmp)
+            # Skip only when the libraries are absent; real build errors still fail.
+            probe = subprocess.run(
+                [*compiler, "-std=c++23", *cjson_flags, "-x", "c++", "-", *libs,
+                 "-o", str(build / "probe")],
+                input="#include <cJSON.h>\n#include <mbedtls/base64.h>\n"
+                      "int main() { cJSON_Delete(cJSON_CreateObject()); size_t n; "
+                      "return mbedtls_base64_encode(nullptr, 0, &n, nullptr, 0); }",
+                capture_output=True,
+                text=True,
+            )
+            if probe.returncode:
+                self.skipTest(
+                    "requires cJSON and mbedTLS development files: " + probe.stderr
+                )
             write_mcp_stubs(build, app_cc)
             driver = build / "driver.cc"
             driver.write_text(DRIVER_CC, encoding="utf-8")
