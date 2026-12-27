@@ -96,6 +96,11 @@ void FaceService::Start() {
              model_available_ ? "available" : "NOT found (fallback to safe mode)");
     LoadConfig();
     RegisterMcpTools();
+    bool endpoint_set = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        endpoint_set = !endpoint_.empty();
+    }
     xTaskCreate(
         [](void* arg) {
             static_cast<FaceService*>(arg)->WatchLoop();
@@ -103,8 +108,7 @@ void FaceService::Start() {
         },
         "face_watch", 8192, this, 2, &task_);
     ESP_LOGI(TAG, "started (mode=%d, endpoint %s, model %s)", mode_.load(),
-             endpoint_.empty() ? "unset" : "set",
-             model_available_ ? "ok" : "missing");
+             endpoint_set ? "set" : "unset", model_available_ ? "ok" : "missing");
 }
 
 bool FaceService::RecognizeOnce(std::vector<FaceHit>& hits, std::string* error) {
@@ -122,9 +126,16 @@ bool FaceService::RecognizeOnce(std::vector<FaceHit>& hits, std::string* error) 
         return false;
     }
     std::vector<uint8_t> jpeg;
-    camera_->SetPreviewEnabled(false);
-    bool captured = camera_->CaptureToJpeg(jpeg);
-    camera_->SetPreviewEnabled(true);
+    bool captured = false;
+    {
+        // Hold capture_mutex_ across preview toggle + capture so concurrent
+        // take_photo / /camera/snap calls cannot observe a transient false
+        // preview_enabled_ flag, and release it before network I/O.
+        std::lock_guard<std::recursive_mutex> capture_lock(camera_->capture_mutex());
+        camera_->SetPreviewEnabled(false);
+        captured = camera_->CaptureToJpeg(jpeg);
+        camera_->SetPreviewEnabled(true);
+    }
     if (!captured || jpeg.empty()) {
         if (error) *error = "capture failed";
         return false;
@@ -132,6 +143,7 @@ bool FaceService::RecognizeOnce(std::vector<FaceHit>& hits, std::string* error) 
 
     auto network = Board::GetInstance().GetNetwork();
     auto http = network->CreateHttp(3);
+    http->SetTimeout(5000);
     http->SetHeader("Transfer-Encoding", "chunked");
     auto write_or_fail = [&http](const char* data, size_t size) -> bool {
         return !http->Write(data, size);
@@ -219,17 +231,28 @@ bool FaceService::RecognizeOnce(std::vector<FaceHit>& hits, std::string* error) 
     }
     cJSON_Delete(root);
 
-    // Record for /face/status
-    std::string summary = "[";
-    for (size_t i = 0; i < hits.size(); ++i) {
-        if (i) summary += ",";
-        summary += "{\"name\":\"" + hits[i].name +
-                   "\",\"score\":" + std::to_string(hits[i].score) + "}";
+    // Record for /face/status using cJSON to guarantee valid JSON escaping.
+    std::string summary = "[]";
+    cJSON* arr = cJSON_CreateArray();
+    if (arr != nullptr) {
+        for (const auto& hit : hits) {
+            cJSON* item = cJSON_CreateObject();
+            if (item != nullptr) {
+                cJSON_AddStringToObject(item, "name", hit.name.c_str());
+                cJSON_AddNumberToObject(item, "score", hit.score);
+                cJSON_AddItemToArray(arr, item);
+            }
+        }
+        char* printed = cJSON_PrintUnformatted(arr);
+        if (printed != nullptr) {
+            summary.assign(printed);
+            cJSON_free(printed);
+        }
+        cJSON_Delete(arr);
     }
-    summary += "]";
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        last_result_ = summary;
+        last_result_ = std::move(summary);
     }
     last_ts_ms_ = esp_timer_get_time() / 1000;
     return true;
@@ -273,7 +296,7 @@ bool FaceService::DetectFaceLocal() {
     // (det_thr0/det_thr1, percent).
     detector_->set_score_thr(det_thr0_.load() / 100.0f, 0);
     detector_->set_score_thr(det_thr1_.load() / 100.0f, 1);
-    std::lock_guard<std::recursive_mutex> capture_lock(camera_->capture_mutex());
+    std::unique_lock<std::recursive_mutex> capture_lock(camera_->capture_mutex());
     D1001Camera::RawFrame frame;
     if (!camera_->CaptureRaw(frame)) {
         return false;
@@ -336,6 +359,9 @@ bool FaceService::DetectFaceLocal() {
             img.data = lb.data();
             img.width = cw;
             img.height = ch;
+            // Frame has been copied into `lb`; release the camera mutex before
+            // esp-dl inference so /camera/snap and take_photo are not stalled.
+            capture_lock.unlock();
         }
     }
     auto& results = detector_->run(img);
@@ -461,7 +487,14 @@ void FaceService::WatchLoop() {
                         ESP_LOGI(TAG, "face confirmed, waking: %s", names.c_str());
                         // <f>...</f> with 18 content bytes: the official cloud
                         // hard-rejects longer detect texts (2dceb7c).
-                        app.WakeWordInvoke("<f>" + TruncateUtf8(names, 18) + "</f>");
+                        // Schedule onto the main task so protocol_ / state checks
+                        // do not race with main-loop mutations.
+                        std::string wake_text = "<f>" + TruncateUtf8(names, 18) + "</f>";
+                        app.Schedule([&app, wake_text = std::move(wake_text)]() {
+                            if (app.GetDeviceState() == kDeviceStateIdle) {
+                                app.WakeWordInvoke(wake_text);
+                            }
+                        });
                         state = DetectState::kCooldown;
                         state_start_us = now;
                     }
@@ -519,20 +552,37 @@ int FaceService::ToggleMode() {
 }
 
 std::string FaceService::StatusJson() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return "{\"mode\":" + std::to_string(mode_.load()) +
-           ",\"model_available\":" + (model_available_ ? "true" : "false") +
-           ",\"endpoint\":\"" + endpoint_ + "\"" +
-           ",\"interval_s\":" + std::to_string(interval_s_.load()) +
-           ",\"threshold\":" + std::to_string(threshold_.load()) +
-           ",\"duration_s\":" + std::to_string(duration_s_.load()) +
-           ",\"cooldown_s\":" + std::to_string(cooldown_s_.load()) +
-           ",\"known_only\":" + std::to_string(known_only_.load()) +
-           ",\"api\":" + std::to_string(api_.load()) +
-           ",\"det_thr0\":" + std::to_string(det_thr0_.load()) +
-           ",\"det_thr1\":" + std::to_string(det_thr1_.load()) +
-           ",\"last\":" + last_result_ +
-           ",\"last_ts_ms\":" + std::to_string(last_ts_ms_.load()) + "}";
+    std::string endpoint;
+    std::string last_result;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        endpoint = endpoint_;
+        last_result = last_result_;
+    }
+    cJSON* root = cJSON_CreateObject();
+    if (root == nullptr) {
+        return "{}";
+    }
+    cJSON_AddNumberToObject(root, "mode", mode_.load());
+    cJSON_AddBoolToObject(root, "model_available", model_available_.load());
+    cJSON_AddStringToObject(root, "endpoint", endpoint.c_str());
+    cJSON_AddNumberToObject(root, "interval_s", interval_s_.load());
+    cJSON_AddNumberToObject(root, "threshold", threshold_.load());
+    cJSON_AddNumberToObject(root, "duration_s", duration_s_.load());
+    cJSON_AddNumberToObject(root, "cooldown_s", cooldown_s_.load());
+    cJSON_AddNumberToObject(root, "known_only", known_only_.load());
+    cJSON_AddNumberToObject(root, "api", api_.load());
+    cJSON_AddNumberToObject(root, "det_thr0", det_thr0_.load());
+    cJSON_AddNumberToObject(root, "det_thr1", det_thr1_.load());
+    cJSON_AddRawToObject(root, "last", last_result.empty() ? "[]" : last_result.c_str());
+    cJSON_AddNumberToObject(root, "last_ts_ms", static_cast<double>(last_ts_ms_.load()));
+    char* printed = cJSON_PrintUnformatted(root);
+    std::string json = printed != nullptr ? printed : "{}";
+    if (printed != nullptr) {
+        cJSON_free(printed);
+    }
+    cJSON_Delete(root);
+    return json;
 }
 
 bool FaceService::ApplyConfigJson(const std::string& body, std::string* error) {
@@ -587,16 +637,31 @@ void FaceService::RegisterMcpTools() {
         PropertyList(), [this](const PropertyList&) -> ReturnValue {
             std::vector<FaceHit> hits;
             std::string error;
+            cJSON* root = cJSON_CreateObject();
+            if (root == nullptr) {
+                return std::string("{\"error\":\"out of memory\"}");
+            }
             if (!RecognizeOnce(hits, &error)) {
-                return std::string("{\"error\":\"") + error + "\"}";
+                cJSON_AddStringToObject(root, "error", error.c_str());
+            } else {
+                cJSON* arr = cJSON_AddArrayToObject(root, "faces");
+                if (arr != nullptr) {
+                    for (const auto& hit : hits) {
+                        cJSON* item = cJSON_CreateObject();
+                        if (item != nullptr) {
+                            cJSON_AddStringToObject(item, "name", hit.name.c_str());
+                            cJSON_AddNumberToObject(item, "score", hit.score);
+                            cJSON_AddItemToArray(arr, item);
+                        }
+                    }
+                }
             }
-            std::string result = "{\"faces\":[";
-            for (size_t i = 0; i < hits.size(); ++i) {
-                if (i) result += ",";
-                result += "{\"name\":\"" + hits[i].name +
-                          "\",\"score\":" + std::to_string(hits[i].score) + "}";
+            char* printed = cJSON_PrintUnformatted(root);
+            std::string result = printed != nullptr ? printed : "{}";
+            if (printed != nullptr) {
+                cJSON_free(printed);
             }
-            result += "]}";
+            cJSON_Delete(root);
             return result;
         });
 

@@ -264,6 +264,41 @@ pin.
 | Touch           | GSL3670 on I2C0 (SDA 37, SCL 38), INT GPIO16 (unused, polled) |
 | Button          | GPIO3                                       |
 
-## HTTP 推送面板
+## Dual-Mic `"MMR"` Audio & Hardware Loopback AEC
 
-局域网 HTTP 推送 Markdown 上屏 / 屏上选择接口，见 [PUSH_PANEL.md](PUSH_PANEL.md)。
+`ReTerminalD1001AudioCodec` captures 4-slot TDM on I2S1 from ES7210:
+
+| TDM slot | Physical ES7210 MIC | Signal | Default gain |
+|---|---|---|---|
+| slot 0 | `MIC1` (`MASK(0)`) | Mic 1 | `AUDIO_MIC_GAIN` (37.5 dB) |
+| slot 1 | `MIC3` (`MASK(2)`) | DAC electrical loopback Ref (pre-PA) | `AUDIO_REF_GAIN` (0.0 dB) |
+| slot 2 | `MIC2` (`MASK(1)`) | Mic 2 | `AUDIO_MIC_GAIN` (37.5 dB) |
+| slot 3 | `MIC4` (`MASK(3)`) | Unused | 0.0 dB |
+
+Compile-time switch in `config.h` / `reterminal_d1001_audio_codec.h`:
+
+- `D1001_ENABLE_DUAL_MIC_MMR=1` (default): `input_channels_ = 3` (`"MMR"`), repacked as `[Mic1(slot0), Mic2(slot2), Ref(slot1)]` for `AfeAudioEngine` dual-mic AEC.
+- `D1001_ENABLE_DUAL_MIC_MMR=0`: reverts to `input_channels_ = 2` (`"MR"`, `[Mic1(slot0), Ref(slot1)]`) for hardware A/B comparison.
+
+Boot logs print the active mode (`mode=MMR, ch=3` or `mode=MR, ch=2`). On-device verification is still needed to confirm Mic2 slot polarity/level, Ref loopback clipping margin at `AUDIO_REF_GAIN`, and dual-mic AEC barge-in vs `"MR"`.
+
+## HTTP 推送面板与短回路联调
+
+局域网 HTTP 推送 Markdown 上屏 / 屏上选择接口（监听 `8080` 端口），完整文档见 [PUSH_PANEL.md](PUSH_PANEL.md)。
+
+`/panel/choice` 使用 `httpd_req_async_handler_begin()` 异步挂起请求，等待用户点选期间不阻塞 `httpd` 主循环，因此并发的 `/panel/close`、`/panel/markdown`、`/face/status` 与 `/api/wake` 均可即时响应。联调示例：
+
+```sh
+IP=<device-ip>
+
+# 1. 推送 Markdown 卡片（30s 自动消失）
+curl -X POST --data-binary $'# 联调测试\n- 项 A\n- 项 B' \
+  "http://$IP:8080/panel/markdown?ttl_s=30"
+
+# 2. 发起屏上选择（默认超时 30s，上限 60s；返回 {"selected":i,"option":"..."}）
+curl -X POST -d '{"title":"确认继续？","options":["继续","取消"],"timeout_s":30}' \
+  "http://$IP:8080/panel/choice"
+
+# 3. 挂起期间可从另一终端远程关闭（choice 调用方立即收到 410 dismissed）
+curl -X POST "http://$IP:8080/panel/close"
+```

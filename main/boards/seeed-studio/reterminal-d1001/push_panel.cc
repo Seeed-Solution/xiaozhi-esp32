@@ -2,11 +2,10 @@
 #include "application.h"
 #include "settings.h"
 
-#include "application.h"
-
 #include <cJSON.h>
 #include <esp_log.h>
 #include <esp_timer.h>
+#include <freertos/task.h>
 
 #include <algorithm>
 #include <cstring>
@@ -196,11 +195,33 @@ PushPanel::PushPanel(LcdDisplay* display) : display_(display) {
 }
 
 PushPanel::~PushPanel() {
+    // Cancel any in-flight async /panel/choice waiter before stopping httpd so
+    // httpd_req_async_handler_complete() finishes while the server is still alive.
+    if (choice_in_flight_.load()) {
+        if (display_ != nullptr) {
+            DisplayLockGuard lock(display_);
+            if (choice_pending_ && choice_selected_ == -2) {
+                choice_selected_ = -1;
+                if (choice_sem_ != nullptr) {
+                    xSemaphoreGive(choice_sem_);
+                }
+            }
+        }
+        for (int i = 0; i < 200 && choice_in_flight_.load(); ++i) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+    }
     if (server_ != nullptr) {
         httpd_stop(server_);
+        server_ = nullptr;
+    }
+    if (display_ != nullptr) {
+        DisplayLockGuard lock(display_);
+        CloseRoot();
     }
     if (choice_sem_ != nullptr) {
         vSemaphoreDelete(choice_sem_);
+        choice_sem_ = nullptr;
     }
 }
 
@@ -556,23 +577,32 @@ esp_err_t PushPanel::HandleMarkdown(httpd_req_t* req) {
             large_text = strcmp(value, "large") == 0;
         }
     }
+    bool choice_busy = false;
     {
         DisplayLockGuard lock(display_);
         // A pending choice keeps the screen; markdown replaces everything else.
         if (choice_pending_) {
-            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "a choice is pending");
-            return ESP_FAIL;
+            choice_busy = true;
+        } else {
+            large_text_ = large_text;
+            OpenRoot("推送内容");
+            RenderMarkdown(body);
+            ArmTtl(ttl_s);
         }
-        large_text_ = large_text;
-        OpenRoot("推送内容");
-        RenderMarkdown(body);
-        ArmTtl(ttl_s);
+    }
+    if (choice_busy) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "a choice is pending");
+        return ESP_FAIL;
     }
     httpd_resp_set_type(req, "text/plain");
     return httpd_resp_send(req, "OK\n", HTTPD_RESP_USE_STRLEN);
 }
 
 esp_err_t PushPanel::HandleChoice(httpd_req_t* req) {
+    if (choice_sem_ == nullptr) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "panel unavailable");
+        return ESP_FAIL;
+    }
     std::string body;
     if (!ReadBody(req, &body)) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "empty or oversized body");
@@ -609,16 +639,28 @@ esp_err_t PushPanel::HandleChoice(httpd_req_t* req) {
         return ESP_FAIL;
     }
 
+    bool expected = false;
+    if (!choice_in_flight_.compare_exchange_strong(expected, true)) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "a choice is already pending");
+        return ESP_FAIL;
+    }
+
+    // Detach the HTTP request from the single-threaded httpd loop so
+    // /panel/close, /panel/markdown, /api/wake, and /face/* stay responsive
+    // while waiting for the user to tap an option.
+    httpd_req_t* async_req = nullptr;
+    if (httpd_req_async_handler_begin(req, &async_req) != ESP_OK || async_req == nullptr) {
+        choice_in_flight_.store(false);
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "async choice failed");
+        return ESP_FAIL;
+    }
+
     {
         DisplayLockGuard lock(display_);
-        if (choice_pending_) {
-            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "a choice is already pending");
-            return ESP_FAIL;
-        }
         ArmTtl(0);
         large_text_ = false;
-        choice_options_ = options;
-        choice_selected_ = -2;  // -2 = still waiting, -1 = dismissed
+        choice_options_ = std::move(options);
+        choice_selected_ = -2;  // -2 = waiting, -1 = dismissed, >=0 = option index
         choice_pending_ = true;
         xSemaphoreTake(choice_sem_, 0);  // drain a stale give, if any
 
@@ -639,39 +681,90 @@ esp_err_t PushPanel::HandleChoice(httpd_req_t* req) {
         }
     }
 
-    bool got = xSemaphoreTake(choice_sem_, pdMS_TO_TICKS(timeout_s * 1000)) == pdTRUE;
-    int selected;
+    struct ChoiceWaitArgs {
+        PushPanel* self;
+        httpd_req_t* async_req;
+        int timeout_s;
+    };
+    auto* args = new ChoiceWaitArgs{this, async_req, timeout_s};
+    BaseType_t created = xTaskCreate(
+        [](void* arg) {
+            auto* wait_args = static_cast<ChoiceWaitArgs*>(arg);
+            PushPanel* self = wait_args->self;
+            httpd_req_t* req_copy = wait_args->async_req;
+            int wait_timeout_s = wait_args->timeout_s;
+            delete wait_args;
+            self->CompleteChoiceAsync(req_copy, wait_timeout_s);
+            vTaskDelete(nullptr);
+        },
+        "panel_choice", 4096, args, 3, nullptr);
+    if (created != pdPASS) {
+        delete args;
+        {
+            DisplayLockGuard lock(display_);
+            choice_pending_ = false;
+            choice_selected_ = -1;
+            choice_options_.clear();
+            CloseRoot();
+        }
+        httpd_resp_send_err(async_req, HTTPD_500_INTERNAL_SERVER_ERROR, "choice task failed");
+        httpd_req_async_handler_complete(async_req);
+        choice_in_flight_.store(false);
+    }
+    return ESP_OK;
+}
+
+void PushPanel::CompleteChoiceAsync(httpd_req_t* async_req, int timeout_s) {
+    xSemaphoreTake(choice_sem_, pdMS_TO_TICKS(timeout_s * 1000));
+    int selected = -2;
+    std::string selected_option;
     {
         DisplayLockGuard lock(display_);
         selected = choice_selected_;
+        if (selected >= 0 && static_cast<size_t>(selected) < choice_options_.size()) {
+            selected_option = choice_options_[selected];
+        } else if (selected >= 0) {
+            selected = -1;
+        }
         choice_pending_ = false;
+        choice_options_.clear();
         CloseRoot();
     }
 
-    if (!got || selected < 0) {
-        httpd_resp_set_status(req, !got ? "408 Request Timeout" : "410 Gone");
-        httpd_resp_set_type(req, "application/json");
-        const char* reason = !got ? "{\"error\":\"timeout\"}\n" : "{\"error\":\"dismissed\"}\n";
-        return httpd_resp_send(req, reason, HTTPD_RESP_USE_STRLEN);
+    if (selected == -2) {
+        httpd_resp_set_status(async_req, "408 Request Timeout");
+        httpd_resp_set_type(async_req, "application/json");
+        httpd_resp_send(async_req, "{\"error\":\"timeout\"}\n", HTTPD_RESP_USE_STRLEN);
+    } else if (selected < 0) {
+        httpd_resp_set_status(async_req, "410 Gone");
+        httpd_resp_set_type(async_req, "application/json");
+        httpd_resp_send(async_req, "{\"error\":\"dismissed\"}\n", HTTPD_RESP_USE_STRLEN);
+    } else {
+        cJSON* answer = cJSON_CreateObject();
+        cJSON_AddNumberToObject(answer, "selected", selected);
+        cJSON_AddStringToObject(answer, "option", selected_option.c_str());
+        char* answer_str = cJSON_PrintUnformatted(answer);
+        httpd_resp_set_type(async_req, "application/json");
+        if (answer_str != nullptr) {
+            httpd_resp_send(async_req, answer_str, HTTPD_RESP_USE_STRLEN);
+            cJSON_free(answer_str);
+        } else {
+            httpd_resp_send_err(async_req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
+        }
+        cJSON_Delete(answer);
     }
-
-    cJSON* answer = cJSON_CreateObject();
-    cJSON_AddNumberToObject(answer, "selected", selected);
-    cJSON_AddStringToObject(answer, "option", choice_options_[selected].c_str());
-    char* answer_str = cJSON_PrintUnformatted(answer);
-    httpd_resp_set_type(req, "application/json");
-    esp_err_t err = httpd_resp_send(req, answer_str, HTTPD_RESP_USE_STRLEN);
-    cJSON_free(answer_str);
-    cJSON_Delete(answer);
-    return err;
+    httpd_req_async_handler_complete(async_req);
+    choice_in_flight_.store(false);
 }
 
 esp_err_t PushPanel::HandleClose(httpd_req_t* req) {
     {
         DisplayLockGuard lock(display_);
         if (choice_pending_) {
-            choice_selected_ = -1;
-            xSemaphoreGive(choice_sem_);
+            if (choice_selected_ == -2) {
+                choice_selected_ = -1;
+                xSemaphoreGive(choice_sem_);
+            }
         } else {
             CloseRoot();
         }
@@ -682,7 +775,7 @@ esp_err_t PushPanel::HandleClose(httpd_req_t* req) {
 
 void PushPanel::OnChoiceClicked(lv_event_t* event) {
     auto* self = static_cast<PushPanel*>(lv_event_get_user_data(event));
-    if (self == nullptr || !self->choice_pending_) {
+    if (self == nullptr || !self->choice_pending_ || self->choice_selected_ != -2) {
         return;
     }
     lv_obj_t* button = static_cast<lv_obj_t*>(lv_event_get_current_target(event));
@@ -826,9 +919,11 @@ void PushPanel::CloseRoot() {
 
 void PushPanel::DismissFromUi() {
     if (choice_pending_) {
-        choice_selected_ = -1;
-        xSemaphoreGive(choice_sem_);
-        // The waiting HTTP worker closes the panel.
+        if (choice_selected_ == -2) {
+            choice_selected_ = -1;
+            xSemaphoreGive(choice_sem_);
+        }
+        // The waiting async task closes the panel.
         return;
     }
     CloseRoot();

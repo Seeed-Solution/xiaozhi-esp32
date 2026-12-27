@@ -2,6 +2,7 @@
 #define XIAOZHI_BOARDS_SEEED_STUDIO_RETERMINAL_D1001_AUDIO_CODEC_H_
 
 #include "audio/audio_codec.h"
+#include "config.h"
 
 #include <driver/i2c_master.h>
 #include <esp_codec_dev.h>
@@ -11,12 +12,26 @@
 #include <mutex>
 #include <vector>
 
+#ifndef D1001_ENABLE_DUAL_MIC_MMR
+#define D1001_ENABLE_DUAL_MIC_MMR 1
+#endif
+
 /**
  * D1001 audio codec: ES8311 playback on I2S0 TX (standard I2S) and ES7210
  * capture on I2S1 RX (TDM 4-slot). The two codecs do not share an I2S
  * topology on this board, so BoxAudioCodec cannot be reused; this class
  * mirrors its esp_codec_dev usage but creates the TX and RX channels
  * independently, following the Seeed D1001 BSP configuration.
+ *
+ * ES7210 TDM4 slot layout:
+ *   - slot 0: Mic1 (physical MIC1)
+ *   - slot 1: DAC electrical loopback reference, pre-PA (physical MIC3)
+ *   - slot 2: Mic2 (physical MIC2)
+ *   - slot 3: unused (physical MIC4)
+ *
+ * When D1001_ENABLE_DUAL_MIC_MMR == 1 (default), Read() emits 3 interleaved
+ * channels in "MMR" order (Mic1, Mic2, Ref) for AfeAudioEngine dual-mic AEC.
+ * Set D1001_ENABLE_DUAL_MIC_MMR to 0 to revert to 2-channel "MR" (Mic1, Ref).
  *
  * The NS4150B power amplifier is controlled by a PCA9535 expander pin. The
  * board installs a callback here so the codec can power the PA only after
