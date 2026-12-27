@@ -5,7 +5,10 @@
 
 #include "mcp_server.h"
 #include <esp_app_desc.h>
+#include <esp_heap_caps.h>
 #include <esp_log.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 #include <algorithm>
 #include <cctype>
 #include <climits>
@@ -46,7 +49,8 @@ void McpServer::AddTool(std::unique_ptr<McpTool> tool) {
         return;
     }
 
-    ESP_LOGI(TAG, "Add tool: %s%s", tool->name().c_str(), tool->user_only() ? " [user]" : "");
+    ESP_LOGI(TAG, "Add tool: %s%s%s", tool->name().c_str(), tool->user_only() ? " [user]" : "",
+             tool->is_async() ? " [async]" : "");
     tools_.push_back(std::move(tool));
 }
 
@@ -85,6 +89,29 @@ constexpr const char* kClientCapabilities = "io.modelcontextprotocol/clientCapab
 constexpr const char* kVisionExtension = "me.xiaozhi/vision";
 constexpr const char* kModernVersion = "2026-07-28";
 constexpr const char* kSupportedVersions = R"(["2026-07-28","2024-11-05"])";
+
+#ifdef CONFIG_ESP_MAIN_TASK_STACK_SIZE
+constexpr size_t kAsyncWorkerStackSize = CONFIG_ESP_MAIN_TASK_STACK_SIZE;
+#else
+constexpr size_t kAsyncWorkerStackSize = 8192;
+#endif
+constexpr UBaseType_t kAsyncWorkerPriority = 1;
+constexpr size_t kAsyncQueueCapacity = 2;
+constexpr size_t kMaxAsyncInFlight = 1 + kAsyncQueueCapacity;  // 1 executing + 2 waiting
+// Leave at least 16 KB of free internal SRAM after allocating the worker stack (which must
+// stay in internal RAM because tool callbacks read NVS when flash cache may be disabled),
+// preserving headroom for Wi-Fi/LwIP RX buffers, TLS/HTTP, audio queues, and JSON-RPC replies
+// on tight no-PSRAM boards (~10-20 KB free SRAM at runtime).
+constexpr size_t kAsyncWorkerHeapReserveBytes = 16 * 1024;
+constexpr const char* kAsyncBusyMessage = "Tool is busy, please try again later";
+
+bool HasHeapForAsyncWorker() {
+    constexpr uint32_t kCaps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+    const size_t largest_block = heap_caps_get_largest_free_block(kCaps);
+    const size_t free_internal = heap_caps_get_free_size(kCaps);
+    return largest_block >= kAsyncWorkerStackSize &&
+           free_internal >= kAsyncWorkerStackSize + kAsyncWorkerHeapReserveBytes;
+}
 
 std::string JsonString(const char* value) {
     CJsonUniquePtr string(cJSON_CreateString(value));
@@ -286,11 +313,11 @@ void McpServer::ParseMessage(const cJSON* json, ResponseSender response_sender) 
     }
 }
 
-void McpServer::SendResponse(const std::string& payload, const ResponseSender& response_sender) {
+void McpServer::SendResponse(std::string payload, const ResponseSender& response_sender) {
     if (response_sender) {
         response_sender(payload);
     } else {
-        Application::GetInstance().SendMcpMessage(payload);
+        Application::GetInstance().SendMcpMessage(std::move(payload));
     }
 }
 
@@ -310,7 +337,7 @@ void McpServer::ReplyResult(const McpRequestContext& context, const std::string&
         payload += result;
     }
     payload += "}";
-    SendResponse(payload, response_sender);
+    SendResponse(std::move(payload), response_sender);
 }
 
 void McpServer::ReplyError(const McpRequestContext& context, int code, const std::string& message,
@@ -335,12 +362,153 @@ void McpServer::ReplyError(const McpRequestContext& context, int code, const std
         payload += data;
     }
     payload += "}}";
-    SendResponse(payload, response_sender);
+    SendResponse(std::move(payload), response_sender);
 }
 
 void McpServer::ReplyError(const McpRequestContext& context, const std::string& message,
                            const ResponseSender& response_sender) {
     ReplyError(context, -32603, message, response_sender);
+}
+
+void McpServer::ReplyToolError(const McpRequestContext& context, const std::string& message,
+                               const ResponseSender& response_sender) {
+    if (context.modern) {
+        std::string error = "{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":";
+        error += JsonString(message.c_str());
+        error += "}]}";
+        ReplyResult(context, error, response_sender);
+    } else {
+        ReplyError(context, message, response_sender);
+    }
+}
+
+void McpServer::ReplyToolCallResult(const McpRequestContext& context,
+                                    std::expected<std::string, std::string> result,
+                                    const ResponseSender& response_sender) {
+    if (!result) {
+        ReplyToolError(context, result.error(), response_sender);
+        return;
+    }
+    ReplyResult(context, *result, response_sender);
+}
+
+void McpServer::ExecuteToolCallSync(const McpRequestContext& context,
+                                    const std::shared_ptr<McpTool>& tool,
+                                    const PropertyList& arguments,
+                                    const ResponseSender& response_sender) {
+    auto result = tool->Call(arguments, context);
+    ReplyToolCallResult(context, std::move(result), response_sender);
+}
+
+void McpServer::AsyncWorkerTaskEntry(void* arg) {
+    static_cast<McpServer*>(arg)->AsyncWorkerLoop();
+    vTaskDelete(nullptr);
+}
+
+void McpServer::AsyncWorkerLoop() {
+    while (true) {
+        AsyncToolRequest request;
+        {
+            std::lock_guard<std::mutex> lock(async_mutex_);
+            if (async_queue_.empty()) {
+                async_executing_ = false;
+                async_worker_running_ = false;
+                std::vector<AsyncToolRequest>().swap(async_queue_);
+                async_in_flight_.store(false, std::memory_order_release);
+                return;
+            }
+            request = std::move(async_queue_.front());
+            async_queue_.erase(async_queue_.begin());
+            async_executing_ = true;
+        }
+
+        if (!request.response_sender && request.session_generation != 0 &&
+            Application::GetInstance().GetAudioSessionGeneration() != request.session_generation) {
+            ESP_LOGW(
+                TAG, "Skipping stale queued async MCP tool %s (session %lu != %lu)",
+                request.tool->name().c_str(),
+                static_cast<unsigned long>(request.session_generation),
+                static_cast<unsigned long>(Application::GetInstance().GetAudioSessionGeneration()));
+            continue;
+        }
+
+        auto result = request.tool->Call(request.arguments, request.context);
+        Application::GetInstance().Schedule([this, context = std::move(request.context),
+                                             response_sender = std::move(request.response_sender),
+                                             session_generation = request.session_generation,
+                                             result = std::move(result)]() mutable {
+            if (!response_sender && session_generation != 0 &&
+                Application::GetInstance().GetAudioSessionGeneration() != session_generation) {
+                ESP_LOGW(TAG, "Discarding stale async MCP tool result (session %lu != %lu)",
+                         static_cast<unsigned long>(session_generation),
+                         static_cast<unsigned long>(
+                             Application::GetInstance().GetAudioSessionGeneration()));
+                result = std::expected<std::string, std::string>{};
+                return;
+            }
+            ReplyToolCallResult(context, std::move(result), response_sender);
+        });
+    }
+}
+
+void McpServer::DispatchAsyncToolCall(AsyncToolRequest request) {
+    bool busy = false;
+    bool fallback_sync = false;
+    {
+        std::lock_guard<std::mutex> lock(async_mutex_);
+        if (async_worker_running_) {
+            const size_t total = async_queue_.size() + (async_executing_ ? 1 : 0);
+            if (total >= kMaxAsyncInFlight) {
+                busy = true;
+            } else {
+                if (async_queue_.size() == async_queue_.capacity()) {
+                    async_queue_.reserve(
+                        std::min<size_t>(kMaxAsyncInFlight, async_queue_.capacity() + 1));
+                }
+                async_queue_.push_back(std::move(request));
+                async_in_flight_.store(true, std::memory_order_release);
+            }
+        } else {
+            // Invariant: no worker is running, so async_queue_ is empty and fallback
+            // preserves FIFO order without overtaking queued requests.
+            if (!HasHeapForAsyncWorker()) {
+                ESP_LOGW(
+                    TAG,
+                    "Insufficient internal SRAM for async MCP worker; running %s synchronously",
+                    request.tool->name().c_str());
+                fallback_sync = true;
+            } else {
+                if (async_queue_.capacity() == 0) {
+                    async_queue_.reserve(1);
+                }
+                async_queue_.push_back(std::move(request));
+                async_worker_running_ = true;
+                async_in_flight_.store(true, std::memory_order_release);
+                if (xTaskCreate(&McpServer::AsyncWorkerTaskEntry, "mcp_worker",
+                                kAsyncWorkerStackSize, this, kAsyncWorkerPriority,
+                                nullptr) != pdPASS) {
+                    ESP_LOGW(TAG,
+                             "Failed to create async MCP worker task; running %s synchronously",
+                             async_queue_.back().tool->name().c_str());
+                    request = std::move(async_queue_.back());
+                    async_queue_.pop_back();
+                    std::vector<AsyncToolRequest>().swap(async_queue_);
+                    async_worker_running_ = false;
+                    async_in_flight_.store(false, std::memory_order_release);
+                    fallback_sync = true;
+                }
+            }
+        }
+    }
+
+    if (busy) {
+        ReplyToolError(request.context, kAsyncBusyMessage, request.response_sender);
+        return;
+    }
+    if (fallback_sync) {
+        ExecuteToolCallSync(request.context, request.tool, request.arguments,
+                            request.response_sender);
+    }
 }
 
 void McpServer::GetToolsList(const McpRequestContext& context, const std::string& cursor,
@@ -449,19 +617,20 @@ void McpServer::DoToolCall(McpRequestContext context, std::shared_ptr<McpTool> t
     }
     Application::GetInstance().Schedule([this, context = std::move(context), tool = std::move(tool),
                                          arguments = std::move(arguments),
-                                         response_sender = std::move(response_sender)]() {
-        auto result = tool->Call(arguments, context);
-        if (!result) {
-            if (context.modern) {
-                std::string error = "{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":";
-                error += JsonString(result.error().c_str());
-                error += "}]}";
-                ReplyResult(context, error, response_sender);
-            } else {
-                ReplyError(context, result.error(), response_sender);
-            }
+                                         response_sender = std::move(response_sender)]() mutable {
+        if (!tool->is_async()) {
+            ExecuteToolCallSync(context, tool, arguments, response_sender);
             return;
         }
-        ReplyResult(context, *result, response_sender);
+        auto& app = Application::GetInstance();
+        const uint32_t session_generation =
+            (!response_sender && app.IsAudioChannelOpened()) ? app.GetAudioSessionGeneration() : 0;
+        DispatchAsyncToolCall(AsyncToolRequest{
+            .context = std::move(context),
+            .tool = std::move(tool),
+            .arguments = std::move(arguments),
+            .response_sender = std::move(response_sender),
+            .session_generation = session_generation,
+        });
     });
 }

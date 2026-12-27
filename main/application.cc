@@ -368,6 +368,7 @@ void Application::Run() {
 void Application::HandleNetworkConnectedEvent() {
     ESP_LOGI(TAG, "Network connected");
     network_connected_ = true;
+    preconnect_next_allowed_us_.store(0, std::memory_order_release);
     auto state = GetDeviceState();
 
     if (state == kDeviceStateStarting || state == kDeviceStateWifiConfiguring) {
@@ -677,6 +678,13 @@ void Application::InitializeProtocol() {
     });
 
     protocol_->OnAudioChannelOpened([this, codec, &board]() {
+        uint32_t next_generation =
+            audio_session_generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
+        if (next_generation == 0) {
+            // 0 is reserved for calls dispatched while no audio channel is open.
+            audio_session_generation_.compare_exchange_strong(next_generation, 1,
+                                                              std::memory_order_acq_rel);
+        }
         if (!preconnect_in_progress_.load(std::memory_order_acquire)) {
             board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
         }
@@ -948,8 +956,7 @@ void Application::StopListening() { xEventGroupSetBits(event_group_, MAIN_EVENT_
 
 void Application::PreconnectAudioChannel() {
     const int64_t now_us = esp_timer_get_time();
-    const int64_t last_us = last_preconnect_us_.load(std::memory_order_relaxed);
-    if (last_us > 0 && (now_us - last_us) < kPreconnectCooldownUs) {
+    if (now_us < preconnect_next_allowed_us_.load(std::memory_order_acquire)) {
         return;
     }
     if (preconnect_pending_.exchange(true, std::memory_order_acq_rel)) {
@@ -967,26 +974,29 @@ void Application::HandlePreconnectAudioChannel() {
         return;
     }
     const int64_t now_us = esp_timer_get_time();
-    const int64_t last_us = last_preconnect_us_.load(std::memory_order_relaxed);
-    if (last_us > 0 && (now_us - last_us) < kPreconnectCooldownUs) {
+    if (now_us < preconnect_next_allowed_us_.load(std::memory_order_acquire)) {
         return;
     }
-    last_preconnect_us_.store(now_us, std::memory_order_relaxed);
+    preconnect_next_allowed_us_.store(now_us + kPreconnectCooldownUs, std::memory_order_release);
 
     ESP_LOGI(TAG, "Preconnecting audio channel");
     preconnect_in_progress_.store(true, std::memory_order_release);
     const bool opened = protocol_->OpenAudioChannel();
     preconnect_in_progress_.store(false, std::memory_order_release);
     const int64_t finish_us = esp_timer_get_time();
-    last_preconnect_us_.store(finish_us, std::memory_order_relaxed);
 
     if (opened) {
+        preconnect_next_allowed_us_.store(finish_us + kPreconnectCooldownUs,
+                                          std::memory_order_release);
         preconnected_idle_channel_ = true;
         preconnect_opened_us_ = finish_us;
         ESP_LOGI(TAG, "Audio channel preconnected in %ld ms",
                  static_cast<long>((finish_us - now_us) / 1000));
     } else {
-        ESP_LOGW(TAG, "Audio channel preconnect failed");
+        preconnect_next_allowed_us_.store(finish_us + kPreconnectFailureBackoffUs,
+                                          std::memory_order_release);
+        ESP_LOGW(TAG, "Audio channel preconnect failed; backing off for %ld s",
+                 static_cast<long>(kPreconnectFailureBackoffUs / 1000000));
     }
 }
 
@@ -1831,6 +1841,10 @@ bool Application::CanEnterSleepMode() {
         return false;
     }
 
+    if (McpServer::GetInstance().HasAsyncToolInFlight()) {
+        return false;
+    }
+
     // Now it is safe to enter sleep mode
     return true;
 }
@@ -1839,9 +1853,9 @@ void Application::RegisterMcpBroadcastCallback(std::function<void(const std::str
     mcp_broadcast_callback_ = std::move(callback);
 }
 
-void Application::SendMcpMessage(const std::string& payload) {
+void Application::SendMcpMessage(std::string payload) {
     // Always schedule to run in main task for thread safety
-    Schedule([this, payload]() {
+    Schedule([this, payload = std::move(payload)]() {
         if (protocol_) {
             protocol_->SendMcpMessage(payload);
         }

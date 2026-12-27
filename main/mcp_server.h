@@ -636,13 +636,32 @@ private:
 
     void ParseCapabilities(const cJSON* capabilities);
 
-    void SendResponse(const std::string& payload, const ResponseSender& response_sender);
+    void SendResponse(std::string payload, const ResponseSender& response_sender);
     void ReplyResult(const McpRequestContext& context, const std::string& result,
                      const ResponseSender& response_sender);
     void ReplyError(const McpRequestContext& context, const std::string& message,
                     const ResponseSender& response_sender);
     void ReplyError(const McpRequestContext& context, int code, const std::string& message,
                     const ResponseSender& response_sender, const std::string& data = {});
+    void ReplyToolError(const McpRequestContext& context, const std::string& message,
+                        const ResponseSender& response_sender);
+    void ReplyToolCallResult(const McpRequestContext& context,
+                             std::expected<std::string, std::string> result,
+                             const ResponseSender& response_sender);
+
+    struct AsyncToolRequest {
+        McpRequestContext context;
+        std::shared_ptr<McpTool> tool;
+        PropertyList arguments;
+        ResponseSender response_sender;
+        uint32_t session_generation = 0;
+    };
+
+    static void AsyncWorkerTaskEntry(void* arg);
+    void AsyncWorkerLoop();
+    void DispatchAsyncToolCall(AsyncToolRequest request);
+    void ExecuteToolCallSync(const McpRequestContext& context, const std::shared_ptr<McpTool>& tool,
+                             const PropertyList& arguments, const ResponseSender& response_sender);
 
     void GetToolsList(const McpRequestContext& context, const std::string& cursor,
                       bool list_user_only_tools, const ResponseSender& response_sender);
@@ -652,6 +671,10 @@ private:
 
     mutable std::mutex tools_mutex_;
     std::vector<std::shared_ptr<McpTool>> tools_;
+    std::mutex async_mutex_;
+    std::vector<AsyncToolRequest> async_queue_;
+    bool async_worker_running_ = false;
+    bool async_executing_ = false;
     std::atomic<bool> async_in_flight_{false};
 };
 
