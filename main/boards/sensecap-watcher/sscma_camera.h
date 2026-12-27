@@ -34,10 +34,12 @@ private:
     lv_img_dsc_t preview_image_;
     std::string explain_url_;
     std::string explain_token_;
+    mutable std::mutex explain_config_mutex_;
     sscma_client_io_handle_t sscma_client_io_handle_;
     sscma_client_handle_t sscma_client_handle_;
     QueueHandle_t sscma_data_queue_;
     JpegData jpeg_data_;
+    mutable std::mutex jpeg_data_mutex_;
     jpeg_dec_handle_t jpeg_dec_;
     jpeg_dec_io_t *jpeg_io_;
     jpeg_dec_header_info_t *jpeg_out_;
@@ -66,8 +68,8 @@ private:
     int detect_debounce_sec = 1; // 验证期间人员离开的去抖动时间1秒
     std::atomic<int> inference_en{0}; // 推理使能开关（0: 关闭, 1: 开启）
     std::atomic<bool> sscma_restarted_{false};
-    
-    sscma_client_model_t *model;
+
+    sscma_client_model_t* model = nullptr;
     int model_class_cnt = 0;
 
     // 人脸识别相关
@@ -85,6 +87,7 @@ public:
     void InitializeMcpTools();
 
     virtual void SetExplainUrl(const std::string& url, const std::string& token);
+    bool SupportsBackgroundCapture() const override { return true; }
     virtual bool Capture();
 
     // Outcome of IdentifyOnce (below), so HTTP/MCP callers can map to a status.
@@ -110,8 +113,9 @@ public:
     ::FaceRecognition::SpeakerIdentity IdentifyOnce(bool allow_preview,
                                                     IdentifyStatus* out_status = nullptr,
                                                     const char** out_reason = nullptr);
-    // lan option 3：后端拉图。复用 Capture()(take_photo 路径)+常驻 jpeg_data_，
-    // 抓一张 JPEG 并在持有 identify_op_mutex_ 期间交给 sink 发送（防并发覆盖，零新增分配）。
+    // lan option 3：后端拉图。复用 CaptureImpl(true)+常驻 jpeg_data_，
+    // 抓一张 JPEG 并在持有 identify_op_mutex_ 期间拷贝独立副本后交给 sink 发送
+    // （防并发覆盖，锁不跨网络 I/O）。
     // 返回 HTTP 状态：200 ok / 503 忙(锁被占或 FaceEmbedBlockReason 阻断) / 500 抓帧失败。
     int CaptureJpegLocked(bool (*sink)(void* ctx, const uint8_t* buf, size_t len), void* ctx);
     // 翻转控制函数
