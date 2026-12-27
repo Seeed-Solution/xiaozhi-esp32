@@ -58,6 +58,10 @@ class McpServerTest(unittest.TestCase):
                     void SendMcpMessage(const std::string& payload) {
                         std::cout << "default\t" << payload << '\n';
                     }
+                    bool SendMcpMessageForSession(const std::string& payload, uint32_t) {
+                        SendMcpMessage(payload);
+                        return true;
+                    }
                     bool IsAudioChannelOpened() const { return false; }
                     uint32_t GetAudioSessionGeneration() const { return 0; }
                     void Reboot() { std::abort(); }

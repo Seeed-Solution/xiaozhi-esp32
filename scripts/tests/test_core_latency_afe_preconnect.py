@@ -798,6 +798,8 @@ int main() {{
         handle_preconnect_fn = block(app_cc, 'void Application::HandlePreconnectAudioChannel()')
         connect_fn = block(app_cc, 'void Application::HandleNetworkConnectedEvent()')
         disconnect_fn = block(app_cc, 'void Application::HandleNetworkDisconnectedEvent()')
+        advance_gen_fn = block(app_cc, 'void Application::AdvanceAudioSessionGeneration()')
+        close_channel_fn = block(app_cc, 'void Application::CloseAudioChannel()')
         idle_timeout_block = block(
             app_cc,
             'if (preconnected_idle_channel_ && GetDeviceState() == kDeviceStateIdle && protocol_ &&',
@@ -882,6 +884,7 @@ struct Application {{
     std::atomic<bool> preconnect_pending_{{false}};
     std::atomic<bool> preconnect_in_progress_{{false}};
     std::atomic<int64_t> preconnect_next_allowed_us_{{0}};
+    std::atomic<uint32_t> audio_session_generation_{{0}};
     TaskHandle_t activation_task_handle_ = nullptr;
     std::unique_ptr<Protocol> protocol_;
     std::deque<std::function<void()>> scheduled_;
@@ -903,6 +906,8 @@ struct Application {{
     void HandlePreconnectAudioChannel();
     void HandleNetworkConnectedEvent();
     void HandleNetworkDisconnectedEvent();
+    void AdvanceAudioSessionGeneration();
+    void CloseAudioChannel();
     void CheckIdleTimeout() {{ {idle_timeout_block} }}
 }};
 
@@ -910,6 +915,8 @@ struct Application {{
 {handle_preconnect_fn}
 {connect_fn}
 {disconnect_fn}
+{advance_gen_fn}
+{close_channel_fn}
 
 int main() {{
     Application app;

@@ -69,6 +69,8 @@ struct Application {
     void StartListeningAudio();
     void ConfigureWakeWordForListening(){}
     void StopNotification(){}
+    void AdvanceAudioSessionGeneration(){}
+    void CloseAudioChannel(){ if(protocol_) protocol_->CloseAudioChannel(); }
     void ResetProtocol();
     void listening_event(){ @listening }
     void playback_drained(){ @drained }
