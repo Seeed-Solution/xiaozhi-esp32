@@ -424,7 +424,7 @@ void FaceService::WatchLoop() {
         // before RecognizeOnce() so audio channel setup overlaps remote HTTP.
         if (preconnect_gate.ShouldPreconnect(face_present, mode_.load(),
                                              app.GetDeviceState() == kDeviceStateIdle,
-                                             state == DetectState::kIdle)) {
+                                             state == DetectState::kIdle, esp_timer_get_time())) {
             app.PreconnectAudioChannel();
         }
         bool hit = false;

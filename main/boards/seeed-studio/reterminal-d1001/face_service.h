@@ -5,6 +5,7 @@
 #include <freertos/task.h>
 
 #include <atomic>
+#include <cstdint>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -22,23 +23,52 @@ struct FaceHit {
 // Kept free of ESP-IDF dependencies so host tests can compile it directly.
 class FacePreconnectGate {
 public:
-    void Reset() { last_face_present_ = false; }
+    // Both absence conditions must hold before re-arming:
+    // - kRearmAbsentDetections prevents a single esp-dl score dip near threshold
+    //   from re-arming when interval_s is large (configurable up to 3600s).
+    // - kRearmAbsentUs prevents short flicker streaks from re-arming when
+    //   interval_s is small (configurable down to 1s).
+    static constexpr int kRearmAbsentDetections = 2;
+    static constexpr int64_t kRearmAbsentUs = 10LL * 1000000LL;
+
+    void Reset() {
+        armed_ = true;
+        absent_count_ = 0;
+        last_seen_us_ = -1;
+    }
 
     // Call once after DetectFaceLocal() returns and before RecognizeOnce().
-    // Returns true only on a false->true face transition while mode is active,
-    // the device is idle, and the detection state machine is in kIdle.
-    bool ShouldPreconnect(bool face_present, int mode, bool device_idle, bool detect_state_idle) {
+    // Returns true only on an armed absence->presence transition while mode is
+    // active, the device is idle, and the detection state machine is in kIdle.
+    // Non-idle periods make no calls here, so they never count as absence.
+    bool ShouldPreconnect(bool face_present, int mode, bool device_idle, bool detect_state_idle,
+                          int64_t now_us) {
         if (mode == 0) {
-            last_face_present_ = false;
+            Reset();
             return false;
         }
-        const bool rising_edge = face_present && !last_face_present_;
-        last_face_present_ = face_present;
-        return rising_edge && device_idle && detect_state_idle;
+        if (face_present) {
+            const bool should_trigger = armed_ && device_idle && detect_state_idle;
+            armed_ = false;
+            absent_count_ = 0;
+            last_seen_us_ = now_us;
+            return should_trigger;
+        }
+        if (!armed_) {
+            ++absent_count_;
+            if (absent_count_ >= kRearmAbsentDetections && last_seen_us_ >= 0 &&
+                (now_us - last_seen_us_) >= kRearmAbsentUs) {
+                armed_ = true;
+                absent_count_ = 0;
+            }
+        }
+        return false;
     }
 
 private:
-    bool last_face_present_ = false;
+    bool armed_ = true;
+    int absent_count_ = 0;
+    int64_t last_seen_us_ = -1;
 };
 
 // Face recognition backed by an external HTTP endpoint (the D1001 has no

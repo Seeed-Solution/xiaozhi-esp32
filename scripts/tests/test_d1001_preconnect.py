@@ -82,7 +82,7 @@ def compile_and_run(test_case, code, sanitizers=('address', 'undefined'), extra_
         )
         test_case.assertEqual(compiled.returncode, 0, compiled.stdout + compiled.stderr)
         env = os.environ.copy()
-        env.setdefault('ASAN_OPTIONS', 'detect_leaks=0:abort_on_error=1')
+        env.setdefault('ASAN_OPTIONS', 'detect_leaks=1:abort_on_error=1')
         env.setdefault('UBSAN_OPTIONS', 'print_stacktrace=1:halt_on_error=1')
         env.setdefault('TSAN_OPTIONS', 'halt_on_error=1:second_deadlock_stack=1')
         result = subprocess.run([str(exe)], capture_output=True, text=True, env=env)
@@ -96,61 +96,84 @@ class D1001PreconnectAndAsyncTests(unittest.TestCase):
 
         code = f"""
 #include <cassert>
+#include <cstdint>
 #include <initializer_list>
 
 {gate_class}
 
 int main() {{
-    // Mode 0 never triggers and resets edge state.
+    constexpr int64_t kS = 1'000'000LL;
+
+    // Mode 0 never triggers and resets debounce state.
     {{
         FacePreconnectGate gate;
-        assert(!gate.ShouldPreconnect(false, 0, true, true));
-        assert(!gate.ShouldPreconnect(true, 0, true, true));
-        assert(!gate.ShouldPreconnect(true, 0, true, true));
-        // Switching to mode 1 after mode 0 must see a clean rising edge.
-        assert(gate.ShouldPreconnect(true, 1, true, true));
+        assert(!gate.ShouldPreconnect(false, 0, true, true, 1 * kS));
+        assert(!gate.ShouldPreconnect(true, 0, true, true, 2 * kS));
+        assert(!gate.ShouldPreconnect(true, 0, true, true, 3 * kS));
+        // First face after mode 0 triggers immediately.
+        assert(gate.ShouldPreconnect(true, 1, true, true, 4 * kS));
         // Same person stays -> never re-triggers.
-        assert(!gate.ShouldPreconnect(true, 1, true, true));
-        assert(!gate.ShouldPreconnect(true, 1, true, true));
-        // Turn mode off while face is still present -> resets edge state.
-        assert(!gate.ShouldPreconnect(true, 0, true, true));
-        // Re-enable mode while face is present -> fresh rising edge triggers.
-        assert(gate.ShouldPreconnect(true, 2, true, true));
+        assert(!gate.ShouldPreconnect(true, 1, true, true, 10 * kS));
+        assert(!gate.ShouldPreconnect(true, 1, true, true, 60 * kS));
+        // Turn mode off while face is still present -> resets gate.
+        assert(!gate.ShouldPreconnect(true, 0, true, true, 61 * kS));
+        // Re-enable mode while face is present -> triggers immediately.
+        assert(gate.ShouldPreconnect(true, 2, true, true, 62 * kS));
     }}
 
-    // Modes 1, 2, 3 trigger once on false->true, then stay quiet until false->true.
+    // Modes 1, 2, 3 trigger once on arrival; re-arm only after >=2 absent
+    // detections AND >=10s since last seen.
     for (int mode : {{1, 2, 3}}) {{
         FacePreconnectGate gate;
-        assert(!gate.ShouldPreconnect(false, mode, true, true));
-        assert(gate.ShouldPreconnect(true, mode, true, true));
-        for (int i = 0; i < 20; ++i) {{
-            assert(!gate.ShouldPreconnect(true, mode, true, true));
+        assert(!gate.ShouldPreconnect(false, mode, true, true, 0 * kS));
+        assert(gate.ShouldPreconnect(true, mode, true, true, 10 * kS));
+        for (int i = 1; i <= 20; ++i) {{
+            assert(!gate.ShouldPreconnect(true, mode, true, true, (10 + i * 5) * kS));
         }}
-        // Person leaves, then returns -> triggers again.
-        assert(!gate.ShouldPreconnect(false, mode, true, true));
-        assert(gate.ShouldPreconnect(true, mode, true, true));
-        assert(!gate.ShouldPreconnect(true, mode, true, true));
+        // Single miss even after >10s does NOT re-arm.
+        assert(!gate.ShouldPreconnect(false, mode, true, true, 125 * kS));
+        assert(!gate.ShouldPreconnect(true, mode, true, true, 130 * kS));
+        // 2 consecutive misses within <10s do NOT re-arm.
+        assert(!gate.ShouldPreconnect(false, mode, true, true, 131 * kS));
+        assert(!gate.ShouldPreconnect(false, mode, true, true, 139 * kS));
+        assert(!gate.ShouldPreconnect(true, mode, true, true, 140 * kS));
+        // 2 consecutive misses AND >=10s since last seen (140s -> 150s) DOES re-arm.
+        assert(!gate.ShouldPreconnect(false, mode, true, true, 145 * kS));
+        assert(!gate.ShouldPreconnect(false, mode, true, true, 150 * kS));
+        assert(gate.ShouldPreconnect(true, mode, true, true, 155 * kS));
+        assert(!gate.ShouldPreconnect(true, mode, true, true, 160 * kS));
     }}
 
-    // Non-idle device or non-kIdle detect state suppresses preconnect.
+    // Non-idle device or non-kIdle detect state suppresses preconnect and disarms.
     {{
         FacePreconnectGate gate;
-        assert(!gate.ShouldPreconnect(true, 2, false, true));
+        assert(!gate.ShouldPreconnect(true, 2, false, true, 10 * kS));
         // Still same person when device becomes idle again -> no spurious edge.
-        assert(!gate.ShouldPreconnect(true, 2, true, true));
-        // Leaves and returns while detect state is validating/cooldown -> suppressed.
-        assert(!gate.ShouldPreconnect(false, 2, true, false));
-        assert(!gate.ShouldPreconnect(true, 2, true, false));
-        // Explicit Reset() clears edge state.
+        assert(!gate.ShouldPreconnect(true, 2, true, true, 15 * kS));
+        // Leaves (both conditions met) while detect state is non-kIdle -> re-arms,
+        // then arrival during non-kIdle is suppressed and disarms again.
+        assert(!gate.ShouldPreconnect(false, 2, true, false, 20 * kS));
+        assert(!gate.ShouldPreconnect(false, 2, true, false, 25 * kS));
+        assert(!gate.ShouldPreconnect(true, 2, true, false, 30 * kS));
+        assert(!gate.ShouldPreconnect(true, 2, true, true, 35 * kS));
+        // Explicit Reset() clears state and re-arms immediately.
         gate.Reset();
-        assert(gate.ShouldPreconnect(true, 3, true, true));
+        assert(gate.ShouldPreconnect(true, 3, true, true, 36 * kS));
     }}
 
-    // First frame already has a face -> treated as false->true rising edge.
+    // First frame already has a face -> triggers immediately.
     {{
         FacePreconnectGate gate;
-        assert(gate.ShouldPreconnect(true, 2, true, true));
-        assert(!gate.ShouldPreconnect(true, 2, true, true));
+        assert(gate.ShouldPreconnect(true, 2, true, true, 5 * kS));
+        assert(!gate.ShouldPreconnect(true, 2, true, true, 10 * kS));
+    }}
+    // Timestamp starting at 0 works properly.
+    {{
+        FacePreconnectGate gate;
+        assert(gate.ShouldPreconnect(true, 2, true, true, 0));
+        assert(!gate.ShouldPreconnect(false, 2, true, true, 5 * kS));
+        assert(!gate.ShouldPreconnect(false, 2, true, true, 10 * kS));
+        assert(gate.ShouldPreconnect(true, 2, true, true, 15 * kS));
     }}
     return 0;
 }}
@@ -324,7 +347,8 @@ int main() {{
 
     // 2. Mode 1: human motion — preconnect once on arrival, confirm after duration_s=2,
     //    no preconnect during validating or cooldown, wake text is <f>有人</f>,
-    //    cooldown waits cooldown_s=8 + face gone, then new arrival triggers again.
+    //    single miss at t=32 + return at t=37 does NOT preconnect but still wakes at t=39;
+    //    true departure (>=2 consecutive misses AND >=10s since last seen) DOES re-arm.
     {{
         reset_harness(1);
         FaceService svc;
@@ -332,40 +356,54 @@ int main() {{
         svc.interval_s_ = 5;
         svc.duration_s_ = 2;
         svc.cooldown_s_ = 8;
-        // t=15: face arrives -> preconnect, kIdle->kValidating (state_start=15)
+        // t=15: face arrives -> preconnect #1, kIdle->kValidating (state_start=15)
         g_script.push_back({{5'000'000, true, true, {{}}}});
         // t=16: validating -> no preconnect
         g_script.push_back({{1'000'000, true, true, {{}}}});
-        // t=17: validating hits duration_s=2 -> wake, kValidating->kCooldown (state_start=17)
+        // t=17: validating hits duration_s=2 -> wake #1, kValidating->kCooldown (state_start=17)
         g_script.push_back({{1'000'000, true, true, {{}}}});
         // t=22, 27: cooldown with face present -> no preconnect, stays in kCooldown
         g_script.push_back({{5'000'000, true, true, {{}}}});
         g_script.push_back({{5'000'000, true, true, {{}}}});
-        // t=32: face gone and past cooldown (32-17=15>=8) -> kCooldown->kIdle
+        // t=32: single miss and past cooldown (32-17=15>=8) -> kCooldown->kIdle, NOT re-armed
         g_script.push_back({{5'000'000, false, true, {{}}}});
-        // t=37: face returns -> preconnect again, kIdle->kValidating (state_start=37)
+        // t=37: face returns -> NO preconnect (only 1 miss), enters kValidating (state_start=37)
         g_script.push_back({{5'000'000, true, true, {{}}}});
         // t=38: validating -> no preconnect
         g_script.push_back({{1'000'000, true, true, {{}}}});
-        // t=39: wake #2
+        // t=39: wake #2 (unchanged timing!), kValidating->kCooldown (state_start=39)
+        g_script.push_back({{1'000'000, true, true, {{}}}});
+        // t=44: true leave miss #1 (dt=5s < 10s, cooldown 44-39=5 < 8)
+        g_script.push_back({{5'000'000, false, true, {{}}}});
+        // t=49: true leave miss #2 (dt=10s >= 10s, cooldown 49-39=10 >= 8) -> RE-ARMED + kIdle
+        g_script.push_back({{5'000'000, false, true, {{}}}});
+        // t=54: face returns after true leave -> preconnect #2
+        g_script.push_back({{5'000'000, true, true, {{}}}});
+        // t=55: validating
+        g_script.push_back({{1'000'000, true, true, {{}}}});
+        // t=56: wake #3
         g_script.push_back({{1'000'000, true, true, {{}}}});
 
         run_watch(svc);
         assert(g_recog_count == 0);
         assert(g_preconnect_count == 2);
-        assert(g_wakes.size() == 2);
+        assert(g_wakes.size() == 3);
         assert(g_wakes[0] == "<f>有人</f>");
         assert(g_wakes[1] == "<f>有人</f>");
+        assert(g_wakes[2] == "<f>有人</f>");
         assert(g_wake_times_s[0] == 17);
         assert(g_wake_times_s[1] == 39);
+        assert(g_wake_times_s[2] == 56);
         assert(g_events[0] == "detect@15");
         assert(g_events[1] == "preconnect@15");
-        // Verify second preconnect happened at t=37
         bool saw_preconnect_37 = false;
+        bool saw_preconnect_54 = false;
         for (const auto& e : g_events) {{
             if (e == "preconnect@37") saw_preconnect_37 = true;
+            if (e == "preconnect@54") saw_preconnect_54 = true;
         }}
-        assert(saw_preconnect_37);
+        assert(!saw_preconnect_37);
+        assert(saw_preconnect_54);
     }}
 
     // 3. Mode 2: smart greeting — preconnect MUST happen before RecognizeOnce,
@@ -401,7 +439,7 @@ int main() {{
 
     // 4. Mode 3: sentry — familiar face stays >30s (DND, stays kIdle):
     //    preconnect fires ONCE on arrival, never re-triggers while same person stays,
-    //    triggers again only after person leaves and returns.
+    //    triggers again only after true departure (>=2 misses AND >=10s since last seen).
     {{
         reset_harness(3);
         FaceService svc;
@@ -415,31 +453,147 @@ int main() {{
         for (int i = 0; i < 8; ++i) {{
             g_script.push_back({{5'000'000, true, true, {{{{"alice", 90}}}}}});
         }}
-        // t=60: person leaves
+        // t=60: miss #1 (dt=5s < 10s)
         g_script.push_back({{5'000'000, false, true, {{}}}});
-        // t=65: stranger arrives -> preconnect BEFORE recognize, enters kValidating
+        // t=65: miss #2 (dt=10s >= 10s) -> RE-ARMED
+        g_script.push_back({{5'000'000, false, true, {{}}}});
+        // t=70: stranger arrives -> preconnect BEFORE recognize, enters kValidating
         g_script.push_back({{5'000'000, true, true, {{{{"unknown", 85}}}}}});
-        // t=67: stranger persists 2s -> wake <f>陌生人</f>
+        // t=72: stranger persists 2s -> wake <f>陌生人</f>
         g_script.push_back({{2'000'000, true, true, {{{{"unknown", 85}}}}}});
 
         run_watch(svc);
         assert(g_preconnect_count == 2);
         assert(g_wakes.size() == 1);
         assert(g_wakes[0] == "<f>陌生人</f>");
-        assert(g_wake_times_s[0] == 67);
+        assert(g_wake_times_s[0] == 72);
         // First arrival ordering
         assert(g_events[0] == "detect@15");
         assert(g_events[1] == "preconnect@15");
         assert(g_events[2] == "recognize@15");
         // Second arrival ordering
-        bool saw_order_65 = false;
+        bool saw_order_70 = false;
         for (size_t i = 0; i + 2 < g_events.size(); ++i) {{
-            if (g_events[i] == "detect@65" && g_events[i + 1] == "preconnect@65" &&
-                g_events[i + 2] == "recognize@65") {{
-                saw_order_65 = true;
+            if (g_events[i] == "detect@70" && g_events[i + 1] == "preconnect@70" &&
+                g_events[i + 2] == "recognize@70") {{
+                saw_order_70 = true;
             }}
         }}
-        assert(saw_order_65);
+        assert(saw_order_70);
+    }}
+
+    // 4b. Mode 3: familiar face alternating present/miss for >2 minutes -> only 1 preconnect.
+    {{
+        reset_harness(3);
+        FaceService svc;
+        svc.mode_ = 3;
+        svc.interval_s_ = 5;
+        // 28 ticks * 5s = 140s (>2 min), alternating true / false.
+        for (int i = 0; i < 28; ++i) {{
+            bool present = (i % 2 == 0);
+            g_script.push_back({{5'000'000, present, true, {{{{"alice", 90}}}}}});
+        }}
+        run_watch(svc);
+        assert(g_preconnect_count == 1);
+        assert(g_wakes.empty());
+        assert(g_events[0] == "detect@15");
+        assert(g_events[1] == "preconnect@15");
+        assert(g_events[2] == "recognize@15");
+    }}
+
+    // 4c. interval_s=1: 2 consecutive misses within <10s do NOT re-arm; true leave does.
+    {{
+        reset_harness(3);
+        FaceService svc;
+        svc.mode_ = 3;
+        svc.interval_s_ = 1;
+        // t=11: face arrives -> preconnect #1
+        g_script.push_back({{1'000'000, true, true, {{{{"alice", 90}}}}}});
+        // t=12, t=13: 2 consecutive misses, but dt=2s < 10s -> NOT re-armed
+        g_script.push_back({{1'000'000, false, true, {{}}}});
+        g_script.push_back({{1'000'000, false, true, {{}}}});
+        // t=14: face returns -> NO preconnect
+        g_script.push_back({{1'000'000, true, true, {{{{"alice", 90}}}}}});
+        // t=15..24: 10 consecutive misses (last seen at t=14, reaches dt=10s at t=24) -> RE-ARMED
+        for (int i = 0; i < 10; ++i) {{
+            g_script.push_back({{1'000'000, false, true, {{}}}});
+        }}
+        // t=25: face returns -> preconnect #2
+        g_script.push_back({{1'000'000, true, true, {{{{"alice", 90}}}}}});
+        run_watch(svc);
+        assert(g_preconnect_count == 2);
+        bool saw_preconnect_11 = false;
+        bool saw_preconnect_25 = false;
+        for (const auto& e : g_events) {{
+            if (e == "preconnect@11") saw_preconnect_11 = true;
+            if (e == "preconnect@25") saw_preconnect_25 = true;
+        }}
+        assert(saw_preconnect_11);
+        assert(saw_preconnect_25);
+    }}
+
+    // 4d. interval_s=60: single miss (>=10s) does NOT re-arm; 2nd miss re-arms.
+    {{
+        reset_harness(3);
+        FaceService svc;
+        svc.mode_ = 3;
+        svc.interval_s_ = 60;
+        // t=70: face arrives -> preconnect #1
+        g_script.push_back({{60'000'000, true, true, {{{{"alice", 90}}}}}});
+        // t=130: single miss (dt=60s >= 10s, but absent_count=1 < 2) -> NOT re-armed
+        g_script.push_back({{60'000'000, false, true, {{}}}});
+        // t=190: face still there -> NO preconnect
+        g_script.push_back({{60'000'000, true, true, {{{{"alice", 90}}}}}});
+        // t=250: miss #1
+        g_script.push_back({{60'000'000, false, true, {{}}}});
+        // t=310: miss #2 (dt=120s >= 10s, absent_count=2 >= 2) -> RE-ARMED
+        g_script.push_back({{60'000'000, false, true, {{}}}});
+        // t=370: face returns -> preconnect #2
+        g_script.push_back({{60'000'000, true, true, {{{{"alice", 90}}}}}});
+        run_watch(svc);
+        assert(g_preconnect_count == 2);
+        bool saw_preconnect_70 = false;
+        bool saw_preconnect_370 = false;
+        for (const auto& e : g_events) {{
+            if (e == "preconnect@70") saw_preconnect_70 = true;
+            if (e == "preconnect@370") saw_preconnect_370 = true;
+        }}
+        assert(saw_preconnect_70);
+        assert(saw_preconnect_370);
+    }}
+
+    // 4e. Non-idle conversation lasting 60s: no detection runs, return to Idle with
+    //     same person still present MUST NOT preconnect.
+    {{
+        reset_harness(3);
+        FaceService svc;
+        svc.mode_ = 3;
+        svc.interval_s_ = 5;
+        // t=15: face arrives -> preconnect #1
+        g_script.push_back({{5'000'000, true, true, {{{{"alice", 90}}}}}});
+        // t=20..75: device busy (Listening) for 60s -> WatchLoop skips DetectFaceLocal
+        for (int i = 0; i < 12; ++i) {{
+            g_script.push_back({{
+                5'000'000,
+                true,
+                true,
+                {{{{"alice", 90}}}},
+                [&]() {{ Application::GetInstance().state.store(kDeviceStateListening); }},
+                nullptr,
+            }});
+        }}
+        // t=80: device back to Idle, same person still there -> NO preconnect
+        g_script.push_back({{
+            5'000'000,
+            true,
+            true,
+            {{{{"alice", 90}}}},
+            [&]() {{ Application::GetInstance().state.store(kDeviceStateIdle); }},
+            nullptr,
+        }});
+        run_watch(svc);
+        assert(g_preconnect_count == 1);
+        assert(g_detect_count == 2);
     }}
 
     // 5. Mode turned off during DetectFaceLocal(): MUST NOT preconnect, MUST reset edge state
