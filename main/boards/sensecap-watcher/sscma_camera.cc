@@ -398,8 +398,12 @@ SscmaCamera::SscmaCamera(esp_io_expander_handle_t io_exp_handle) {
                         break;
                 }
 
-                const bool object_preconnect_armed = self->object_preconnect_armer_.OnFrame(
-                    is_object_detected, object_started_validating, cur_tm);
+                if (self->object_preconnect_armer_reset_pending_.exchange(
+                        false, std::memory_order_acq_rel)) {
+                    self->object_preconnect_armer_.Reset();
+                }
+                const bool object_preconnect_armed =
+                    self->object_preconnect_armer_.OnFrame(is_object_detected, cur_tm);
                 if (object_started_validating && object_preconnect_armed) {
                     const char* target_class_name = nullptr;
                     if (self->model != nullptr && detect_target >= 0 &&
@@ -421,6 +425,7 @@ SscmaCamera::SscmaCamera(esp_io_expander_handle_t io_exp_handle) {
                             heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
                         if (watcher_preconnect::ShouldPreconnectOnObjectTransition(
                                 object_started_validating, target_class_name, gate)) {
+                            self->object_preconnect_armer_.Consume();
                             Application::GetInstance().PreconnectAudioChannel();
                         } else {
                             ESP_LOGI(TAG, "Skip object preconnect: low internal SRAM (%zu < %zu)",
@@ -1975,7 +1980,13 @@ void SscmaCamera::SetVisionWakeMode(int mode) {
     // Apply at runtime. The modes are mutually exclusive; the main camera task
     // already gives face mode priority over object detection, but we keep the
     // underlying switches consistent so GetVisionWakeMode() is unambiguous.
-    inference_en = want_inference ? 1 : 0;
+    const int prev_inference_en =
+        inference_en.exchange(want_inference ? 1 : 0, std::memory_order_acq_rel);
+    if (want_inference && prev_inference_en == 0) {
+        // Request the on_event task to reset object preconnect arming; never
+        // mutate object_preconnect_armer_ directly from another thread.
+        object_preconnect_armer_reset_pending_.store(true, std::memory_order_release);
+    }
     face_recognition_en_ = want_face;
     auto& face_rec = FaceRecognition::GetInstance();
     face_rec.SetEnabled(want_face);
