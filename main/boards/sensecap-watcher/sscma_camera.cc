@@ -159,7 +159,31 @@ SscmaCamera::SscmaCamera(esp_io_expander_handle_t io_exp_handle) {
                     int face_count = cJSON_GetArraySize(faces);
 
                     if (face_count > 0) {
-                        face_rec.NotifyFacePresent();
+                        const bool face_rising_edge = face_rec.NotifyFacePresent();
+                        if (face_rising_edge) {
+                            watcher_preconnect::PreconnectGateInput gate = {
+                                .is_idle = (Application::GetInstance().GetDeviceState() ==
+                                            kDeviceStateIdle),
+                                .single_shot_pending = self->single_shot_pending_.load(),
+                                .capture_in_progress = self->capture_in_progress_.load(),
+                                .inference_paused = self->inference_paused_.load(),
+                                .vision_mode_enabled = self->face_recognition_en_.load(),
+                                .free_internal_sram_bytes = 0,
+                            };
+                            if (watcher_preconnect::ArePreconnectConditionsMet(gate)) {
+                                gate.free_internal_sram_bytes =
+                                    heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+                                if (watcher_preconnect::ShouldPreconnectOnFaceEdge(face_rising_edge,
+                                                                                   gate)) {
+                                    Application::GetInstance().PreconnectAudioChannel();
+                                } else {
+                                    ESP_LOGI(
+                                        TAG, "Skip face preconnect: low internal SRAM (%zu < %zu)",
+                                        gate.free_internal_sram_bytes,
+                                        watcher_preconnect::kPreconnectMinFreeInternalSramBytes);
+                                }
+                            }
+                        }
                         for (int i = 0; i < face_count; i++) {
                             cJSON *face = cJSON_GetArrayItem(faces, i);
                             if (face == NULL) continue;
@@ -327,7 +351,8 @@ SscmaCamera::SscmaCamera(esp_io_expander_handle_t io_exp_handle) {
                     self->need_start_cooldown = false;
                     ESP_LOGI(TAG, "Starting cooldown timer");
                 }
-                
+
+                bool object_started_validating = false;
                 // 状态机驱动的检测逻辑 - 只在人员出现时触发
                 switch (self->detection_state) {
                     case SscmaCamera::IDLE:
@@ -336,6 +361,7 @@ SscmaCamera::SscmaCamera(esp_io_expander_handle_t io_exp_handle) {
                             self->detection_state = SscmaCamera::VALIDATING;
                             self->state_start_time = cur_tm; // 记录物体出现时间
                             self->last_detected_time = cur_tm; // 初始化最后检测时间
+                            object_started_validating = true;
                             ESP_LOGI(TAG, "object appeared, starting validation");
                         }
                         break;
@@ -372,6 +398,37 @@ SscmaCamera::SscmaCamera(esp_io_expander_handle_t io_exp_handle) {
                         break;
                 }
 
+                const bool object_preconnect_armed = self->object_preconnect_armer_.OnFrame(
+                    is_object_detected, object_started_validating, cur_tm);
+                if (object_started_validating && object_preconnect_armed) {
+                    const char* target_class_name = nullptr;
+                    if (self->model != nullptr && detect_target >= 0 &&
+                        detect_target < self->model_class_cnt) {
+                        target_class_name = self->model->classes[detect_target];
+                    }
+                    watcher_preconnect::PreconnectGateInput gate = {
+                        .is_idle =
+                            (Application::GetInstance().GetDeviceState() == kDeviceStateIdle),
+                        .single_shot_pending = self->single_shot_pending_.load(),
+                        .capture_in_progress = self->capture_in_progress_.load(),
+                        .inference_paused = self->inference_paused_.load(),
+                        .vision_mode_enabled = (self->inference_en.load() != 0),
+                        .free_internal_sram_bytes = 0,
+                    };
+                    if (watcher_preconnect::IsHumanSemanticTarget(target_class_name) &&
+                        watcher_preconnect::ArePreconnectConditionsMet(gate)) {
+                        gate.free_internal_sram_bytes =
+                            heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+                        if (watcher_preconnect::ShouldPreconnectOnObjectTransition(
+                                object_started_validating, target_class_name, gate)) {
+                            Application::GetInstance().PreconnectAudioChannel();
+                        } else {
+                            ESP_LOGI(TAG, "Skip object preconnect: low internal SRAM (%zu < %zu)",
+                                     gate.free_internal_sram_bytes,
+                                     watcher_preconnect::kPreconnectMinFreeInternalSramBytes);
+                        }
+                    }
+                }
 
                 if( is_need_wake ) {
                     ESP_LOGI(TAG, "Validation complete, triggering conversation (type=%d, res=%dx%d)",
@@ -667,7 +724,8 @@ SscmaCamera::SscmaCamera(esp_io_expander_handle_t io_exp_handle) {
             if (listening_since > 0 && !listening_check_pending) {
                 auto& app = Application::GetInstance();
                 int64_t now = esp_timer_get_time();
-                if (listening_active.exchange(false) || !app.GetAudioService().IsPlaybackIdle()) {
+                if (listening_active.exchange(false) || !app.GetAudioService().IsPlaybackIdle() ||
+                    McpServer::GetInstance().HasAsyncToolInFlight()) {
                     listening_since = now;
                 } else if (now - listening_since > kListeningSilenceTimeoutUs) {
                     listening_check_pending = true;
@@ -675,7 +733,8 @@ SscmaCamera::SscmaCamera(esp_io_expander_handle_t io_exp_handle) {
                         auto& audio = app.GetAudioService();
                         if (app.GetDeviceState() != kDeviceStateListening) {
                             listening_check_pending = false;
-                        } else if (audio.IsVoiceDetected() || !audio.IsPlaybackIdle()) {
+                        } else if (audio.IsVoiceDetected() || !audio.IsPlaybackIdle() ||
+                                   McpServer::GetInstance().HasAsyncToolInFlight()) {
                             listening_active = true;
                             listening_check_pending = false;
                         } else {
@@ -1348,11 +1407,17 @@ void SscmaCamera::InitializeMcpTools() {
 }
 
 void SscmaCamera::SetExplainUrl(const std::string& url, const std::string& token) {
+    std::lock_guard<std::mutex> lock(explain_config_mutex_);
     explain_url_ = url;
     explain_token_ = token;
 }
 
 bool SscmaCamera::Capture() {
+    std::unique_lock<std::mutex> op(identify_op_mutex_, std::try_to_lock);
+    if (!op.owns_lock()) {
+        ESP_LOGW(TAG, "Capture: camera busy (identify_op_mutex_ held)");
+        return false;
+    }
     return CaptureImpl(true);
 }
 
@@ -1372,8 +1437,13 @@ int SscmaCamera::CaptureJpegLocked(bool (*sink)(void*, const uint8_t*, size_t), 
             return 503;
         }
         TaskPriorityReset priority_reset(1);  // 抓拍期间降优先级（take_photo 同款）
-        if (!Capture() || jpeg_data_.buf == nullptr || jpeg_data_.len == 0) {
-            ESP_LOGE(TAG, "CaptureJpegLocked: Capture failed / empty JPEG");
+        if (!CaptureImpl(true)) {
+            ESP_LOGE(TAG, "CaptureJpegLocked: Capture failed");
+            return 500;
+        }
+        std::lock_guard<std::mutex> jpeg_lock(jpeg_data_mutex_);
+        if (jpeg_data_.buf == nullptr || jpeg_data_.len == 0) {
+            ESP_LOGE(TAG, "CaptureJpegLocked: empty JPEG");
             return 500;
         }
         jpeg_len = jpeg_data_.len;
@@ -1433,8 +1503,18 @@ bool SscmaCamera::CaptureImpl(bool drive_preview) {
         return false;
     }
 
-    capture_in_progress_ = true;
+    // Store timestamp before raising capture_in_progress_ so the camera task
+    // cannot observe capture_in_progress_=true with a stale timestamp.
     capture_started_at_ = esp_timer_get_time() / 1000000;
+    capture_in_progress_ = true;
+    struct CaptureProgressGuard {
+        std::atomic<bool>& active;
+        std::atomic<int64_t>& started_at;
+        ~CaptureProgressGuard() {
+            started_at = 0;
+            active = false;
+        }
+    } capture_guard{capture_in_progress_, capture_started_at_};
     // Capture reconfigures the sensor (mode 3) → any single-shot warm state is stale.
     himax_face_warm_.store(false);
 
@@ -1457,7 +1537,6 @@ bool SscmaCamera::CaptureImpl(bool drive_preview) {
             return sscma_client_set_sensor(sscma_client_handle_, 1, 3, true);
         }()) {
         ESP_LOGE(TAG, "Failed to set sensor");
-        capture_in_progress_ = false;
         return false;
     }
     ESP_LOGI(TAG, "Capturing image...");
@@ -1467,30 +1546,38 @@ bool SscmaCamera::CaptureImpl(bool drive_preview) {
             return sscma_client_sample(sscma_client_handle_, 2);
         }()) {
         ESP_LOGE(TAG, "Failed to capture image from SSCMA client");
-        capture_in_progress_ = false;
         return false;
     }
     vTaskDelay(pdMS_TO_TICKS(500)); // 等待SSCMA客户端处理数据
     if (xQueueReceive(sscma_data_queue_, &data, pdMS_TO_TICKS(2000)) != pdPASS) {
         ESP_LOGE(TAG, "Failed to receive JPEG data from SSCMA client");
-        capture_in_progress_ = false;
         return false;
     }
 
-    if (jpeg_data_.buf == nullptr) {
-        heap_caps_free(data.img);
-        capture_in_progress_ = false;
-        return false;
-    }
-
-    ret = mbedtls_base64_decode(jpeg_data_.buf, IMG_JPEG_BUF_SIZE, &jpeg_data_.len, data.img, data.len);
-    if (ret != 0 || jpeg_data_.len == 0) {
-        ESP_LOGE(TAG, "Failed to decode base64 image data, ret: %d, output_len: %zu", ret, jpeg_data_.len);
-        heap_caps_free(data.img);
-        capture_in_progress_ = false;
-        return false;
+    bool buf_missing = false;
+    size_t decoded_len = 0;
+    {
+        std::lock_guard<std::mutex> jpeg_lock(jpeg_data_mutex_);
+        if (jpeg_data_.buf == nullptr) {
+            buf_missing = true;
+        } else {
+            ret = mbedtls_base64_decode(jpeg_data_.buf, IMG_JPEG_BUF_SIZE, &jpeg_data_.len,
+                                        data.img, data.len);
+            if (ret != 0) {
+                jpeg_data_.len = 0;
+            }
+            decoded_len = jpeg_data_.len;
+        }
     }
     heap_caps_free(data.img);
+    if (buf_missing) {
+        return false;
+    }
+    if (ret != 0 || decoded_len == 0) {
+        ESP_LOGE(TAG, "Failed to decode base64 image data, ret: %d, output_len: %zu", ret,
+                 decoded_len);
+        return false;
+    }
 
     // drive_preview now means "should this capture show an on-screen preview".
     // When false, jpeg_data_ is still populated for RemoteRecognize; we just skip
@@ -1498,37 +1585,33 @@ bool SscmaCamera::CaptureImpl(bool drive_preview) {
     // step below is marshaled to the main loop (§8e F4), so this path is now
     // thread-safe from an httpd worker too.
     if (!drive_preview) {
-        capture_in_progress_ = false;
         return true;
     }
 
     // 发送到远程显示
     auto* remote = RemoteDisplay::GetInstance();
     if (remote->IsRunning()) {
-        remote->SendPreviewImage(jpeg_data_.buf, jpeg_data_.len);
+        remote->SendPreviewImage(jpeg_data_.buf, decoded_len);
     }
 
     //DECODE JPEG
     if (!jpeg_dec_ || !jpeg_io_ || !jpeg_out_) {
-        capture_in_progress_ = false;
         return true;
     }
     if (!preview_image_.data) {
         preview_image_.data = (uint8_t*)jpeg_calloc_align(preview_image_.data_size, 16);
         if (preview_image_.data == nullptr) {
             ESP_LOGE(TAG, "Failed to allocate memory for preview image");
-            capture_in_progress_ = false;
             return true;
         }
     }
     jpeg_io_->inbuf = jpeg_data_.buf;
-    jpeg_io_->inbuf_len = jpeg_data_.len;
+    jpeg_io_->inbuf_len = decoded_len;
     ret = jpeg_dec_parse_header(jpeg_dec_, jpeg_io_, jpeg_out_);
     if (ret < 0) {
         ESP_LOGE(TAG, "Failed to parse JPEG header, ret: %d", ret);
         heap_caps_free((void*)preview_image_.data);
         preview_image_.data = nullptr;
-        capture_in_progress_ = false;
         return true;
     }
     jpeg_io_->outbuf = (unsigned char*)preview_image_.data;
@@ -1541,7 +1624,6 @@ bool SscmaCamera::CaptureImpl(bool drive_preview) {
         ESP_LOGE(TAG, "Failed to decode JPEG image, ret: %d", ret);
         heap_caps_free((void*)preview_image_.data);
         preview_image_.data = nullptr;
-        capture_in_progress_ = false;
         return true;
     }
 
@@ -1553,7 +1635,6 @@ bool SscmaCamera::CaptureImpl(bool drive_preview) {
                         preview_image_.header.w, preview_image_.header.h);
     heap_caps_free((void*)preview_image_.data);
     preview_image_.data = nullptr;
-    capture_in_progress_ = false;
     return true;
 }
 bool SscmaCamera::SetHMirror(bool enabled) {
@@ -1579,7 +1660,14 @@ bool SscmaCamera::SetVFlip(bool enabled) {
  * @warning 如果摄像头缓冲区为空或网络连接失败，将返回错误信息
  */
 std::expected<std::string, std::string> SscmaCamera::Explain(const std::string& question) {
-    return Explain(question, explain_url_, explain_token_);
+    std::string url;
+    std::string token;
+    {
+        std::lock_guard<std::mutex> lock(explain_config_mutex_);
+        url = explain_url_;
+        token = explain_token_;
+    }
+    return Explain(question, url, token);
 }
 
 std::expected<std::string, std::string> SscmaCamera::Explain(const std::string& question,
@@ -1596,6 +1684,32 @@ std::expected<std::string, std::string> SscmaCamera::Explain(const std::string& 
     auto http = network->CreateHttp(3);
     if (!http) {
         return std::unexpected("Failed to create HTTP client");
+    }
+
+    // Copy the captured JPEG into an independent PSRAM buffer under a short
+    // lock so concurrent CaptureImpl writes cannot corrupt the upload; the lock
+    // is released before any network I/O and RAII frees the copy on every exit.
+    struct PsramFree {
+        void operator()(uint8_t* p) const {
+            if (p != nullptr) {
+                heap_caps_free(p);
+            }
+        }
+    };
+    std::unique_ptr<uint8_t, PsramFree> jpeg_copy;
+    size_t jpeg_len = 0;
+    {
+        std::lock_guard<std::mutex> lock(jpeg_data_mutex_);
+        if (jpeg_data_.buf == nullptr || jpeg_data_.len == 0) {
+            return std::unexpected("No image captured");
+        }
+        jpeg_len = jpeg_data_.len;
+        jpeg_copy.reset(
+            static_cast<uint8_t*>(heap_caps_malloc(jpeg_len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)));
+        if (!jpeg_copy) {
+            return std::unexpected("Failed to allocate JPEG copy");
+        }
+        memcpy(jpeg_copy.get(), jpeg_data_.buf, jpeg_len);
     }
     // 构造multipart/form-data请求体
     std::string boundary = "----ESP32_CAMERA_BOUNDARY";
@@ -1651,8 +1765,8 @@ std::expected<std::string, std::string> SscmaCamera::Explain(const std::string& 
         return std::unexpected("Failed to upload photo");
     }
 
-    // 第三块：JPEG数据
-    if (write_or_fail((const char*)jpeg_data_.buf, jpeg_data_.len)) {
+    // 第三块：JPEG数据（独立 PSRAM 副本，避免与并发 CaptureImpl 互斥）
+    if (write_or_fail(reinterpret_cast<const char*>(jpeg_copy.get()), jpeg_len)) {
         http->Close();
         return std::unexpected("Failed to upload photo");
     }
@@ -1684,7 +1798,8 @@ std::expected<std::string, std::string> SscmaCamera::Explain(const std::string& 
     std::string result = http->ReadAll();
     http->Close();
 
-    ESP_LOGI(TAG, "Explain image size=%d, question=%s\n%s", jpeg_data_.len, question.c_str(), result.c_str());
+    ESP_LOGI(TAG, "Explain image size=%zu, question=%s\n%s", jpeg_len, question.c_str(),
+             result.c_str());
     return result;
 }
 
@@ -1968,17 +2083,18 @@ void SscmaCamera::InitializeFaceMcpTools() {
     // could at worst make it say a wrong name in chat — it cannot move inventory,
     // because the warehouse gate does not consult this tool's result. Shares
     // IdentifyOnce()/identify_op_mutex_ with the backend pull, so the two never
-    // race a frame (one gets kBusy). allow_preview=true: runs on the main loop,
-    // where SetPreviewImage is safe, so the user sees their photo.
-    mcp_server.AddUserOnlyTool("self.face.identify",
+    // race a frame (one gets kBusy). allow_preview=true: runs asynchronously on
+    // a worker task (or falls back to the main loop); MarshalPreviewFrame marshals
+    // SetPreviewImage onto the main loop so the user safely sees their photo.
+    auto identify_tool = std::make_unique<McpTool>(
+        "self.face.identify",
         "现场拍一张照做人脸识别，仅用于回答「你是谁」这类问题（体验用途，不用于任何鉴权）。\n"
         "使用场景：仅当用户明确问「你能认出我吗 / 我是谁 / 看看这是谁」时调用。\n"
         "禁止：不要在出库/入库/移库等任何仓库操作前调用本工具做身份确认——那些操作"
         "的身份校验由后端自动完成，你无需也不应提前验证，直接调用仓库工具即可。\n"
         "返回：{\"valid\":bool,\"name\":string,\"subject_id\":int,\"similarity\":float}。\n"
         "valid=false 表示没拍到人脸或不认识（陌生人）；忙时返回 error=busy。",
-        PropertyList(),
-        [this](const PropertyList&) -> ReturnValue {
+        PropertyList(), [this](const PropertyList&) -> ReturnValue {
             IdentifyStatus st = IdentifyStatus::kOk;
             const char* reason = nullptr;
             FaceRecognition::SpeakerIdentity s =
@@ -1991,7 +2107,8 @@ void SscmaCamera::InitializeFaceMcpTools() {
             }
             std::string name;  // minimal JSON string escaping
             for (char c : s.name) {
-                if (c == '"' || c == '\\') name += '\\';
+                if (c == '"' || c == '\\')
+                    name += '\\';
                 name += c;
             }
             char sim[16];
@@ -2005,13 +2122,16 @@ void SscmaCamera::InitializeFaceMcpTools() {
             result += "}";
             return result;
         });
+    identify_tool->set_user_only(true);
+    identify_tool->set_async(true);
+    mcp_server.AddTool(std::move(identify_tool));
 
     ESP_LOGI(TAG, "Face recognition MCP tools initialized");
 }
 
 // Shared on-demand identify — see the header for the F1..F4 contract. Called by
-// the self.face.identify MCP tool (allow_preview=true, main loop) and the HTTP
-// /api/face/current-speaker?fresh=1 endpoint (allow_preview=false, httpd worker).
+// the self.face.identify MCP tool (allow_preview=true, async worker or main loop)
+// and the HTTP /api/face/current-speaker?fresh=1 endpoint (allow_preview=false, httpd worker).
 FaceRecognition::SpeakerIdentity SscmaCamera::IdentifyOnce(
         bool allow_preview, IdentifyStatus* out_status, const char** out_reason) {
     FaceRecognition::SpeakerIdentity s;
@@ -2056,7 +2176,8 @@ FaceRecognition::SpeakerIdentity SscmaCamera::IdentifyOnce(
     bool remote_answered = false;
     if (id_mode == "lan" && !id_url.empty()) {
         // F4: httpd-worker path passes allow_preview=false -> CaptureImpl skips
-        // preview upload; MCP main-loop path keeps the on-screen preview.
+        // preview upload; MCP path keeps the on-screen preview (marshaled to
+        // the main loop inside MarshalPreviewFrame).
         if (this->CaptureImpl(allow_preview)) {
             std::string rname;
             float rconf = 0.0f;

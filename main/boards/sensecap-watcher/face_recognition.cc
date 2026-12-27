@@ -204,30 +204,37 @@ void FaceRecognition::SetCooldownInterval(int seconds) {
     ESP_LOGI(TAG, "Cooldown interval set to %ds", seconds);
 }
 
-void FaceRecognition::NotifyFacePresent() {
-    std::lock_guard<std::mutex> lock(state_mutex_);
-    last_face_seen_us_ = esp_timer_get_time();
-    // Throttled INFO (every ~2s) so serial isn't flooded at 14fps.
-    static int64_t last_present_log_us = 0;
-    int64_t now = esp_timer_get_time();
-    if (now - last_present_log_us > 2000000) {
-        last_present_log_us = now;
-        ESP_LOGI(TAG, "NotifyFacePresent (state=%d)", (int)state_);
+bool FaceRecognition::NotifyFacePresent() {
+    bool should_preconnect = false;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        int64_t now = esp_timer_get_time();
+        bool rising_edge = face_presence_.OnFacePresent(now, kFaceGoneDebounceUs);
+        last_face_seen_us_ = now;
+        should_preconnect = rising_edge && enabled_ && state_ != FaceDetectionState::COOLDOWN;
+        // Throttled INFO (every ~2s) so serial isn't flooded at 14fps.
+        static int64_t last_present_log_us = 0;
+        if (now - last_present_log_us > 2000000) {
+            last_present_log_us = now;
+            ESP_LOGI(TAG, "NotifyFacePresent (state=%d)", (int)state_);
+        }
     }
+    return should_preconnect;
 }
 
 void FaceRecognition::NotifyNoFace() {
     std::lock_guard<std::mutex> lock(state_mutex_);
 
+    int64_t now = esp_timer_get_time();
+    face_presence_.OnNoFace(now, kFaceGoneDebounceUs);
+
     // Throttled INFO (every ~2s) so serial isn't flooded at 14fps.
     static int64_t last_noface_log_us = 0;
-    int64_t log_now = esp_timer_get_time();
-    if (log_now - last_noface_log_us > 2000000) {
-        last_noface_log_us = log_now;
+    if (now - last_noface_log_us > 2000000) {
+        last_noface_log_us = now;
         ESP_LOGI(TAG, "NotifyNoFace (state=%d)", (int)state_);
     }
 
-    int64_t now = esp_timer_get_time();
     // Face gone for the debounce period → this person is done. Reset the
     // unknown-grace streak so the NEXT person to appear gets a fresh grace
     // window (otherwise a stale grace start would prematurely declare them
