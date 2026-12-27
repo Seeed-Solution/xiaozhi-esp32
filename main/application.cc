@@ -129,6 +129,13 @@ void Application::Initialize() {
     callbacks.on_playback_progress = [this](uint32_t playback_id, uint32_t media_position_ms) {
         notify_player_.OnPlaybackProgress(playback_id, media_position_ms);
     };
+    callbacks.on_first_pcm_out = [this](int64_t pcm_out_us) {
+        int64_t expected = 0;
+        if (turn_metrics_.first_pcm_out_us.compare_exchange_strong(expected, pcm_out_us,
+                                                                   std::memory_order_acq_rel)) {
+            xEventGroupSetBits(event_group_, MAIN_EVENT_TURN_METRICS_READY);
+        }
+    };
     audio_service_.SetCallbacks(callbacks);
 
     // Load local fonts, images and speech models before starting the network. A pending
@@ -235,7 +242,7 @@ void Application::Run() {
         MAIN_EVENT_NETWORK_CONNECTED | MAIN_EVENT_NETWORK_DISCONNECTED | MAIN_EVENT_TOGGLE_CHAT |
         MAIN_EVENT_START_LISTENING | MAIN_EVENT_STOP_LISTENING | MAIN_EVENT_ACTIVATION_DONE |
         MAIN_EVENT_STATE_CHANGED | MAIN_EVENT_PLAYBACK_DRAINED | MAIN_EVENT_STARTUP_HINT_TIMEOUT |
-        MAIN_EVENT_PROTOCOL_PENDING;
+        MAIN_EVENT_PROTOCOL_PENDING | MAIN_EVENT_TURN_METRICS_READY;
 
     while (true) {
         auto bits = xEventGroupWaitBits(event_group_, ALL_EVENTS, pdTRUE, pdFALSE, portMAX_DELAY);
@@ -306,9 +313,21 @@ void Application::Run() {
 
         if (bits & MAIN_EVENT_VAD_CHANGE) {
             if (GetDeviceState() == kDeviceStateListening) {
+                if (audio_service_.IsVoiceDetected()) {
+                    if (IsTurnMetricsLogged()) {
+                        BeginTurnMetrics();
+                        MarkTurnChannelOpen();
+                    }
+                } else {
+                    MarkTurnSpeechEnd(true);
+                }
                 auto led = Board::GetInstance().GetLed();
                 led->OnStateChanged();
             }
+        }
+
+        if (bits & MAIN_EVENT_TURN_METRICS_READY) {
+            LogTurnMetrics();
         }
 
         if (bits & MAIN_EVENT_SCHEDULE) {
@@ -322,6 +341,13 @@ void Application::Run() {
 
         if (bits & MAIN_EVENT_CLOCK_TICK) {
             clock_ticks_++;
+            if (preconnected_idle_channel_ && GetDeviceState() == kDeviceStateIdle && protocol_ &&
+                protocol_->IsAudioChannelOpened() &&
+                (esp_timer_get_time() - preconnect_opened_us_) >= kPreconnectIdleTimeoutUs) {
+                ESP_LOGI(TAG, "Closing unused preconnected audio channel after idle timeout");
+                preconnected_idle_channel_ = false;
+                protocol_->CloseAudioChannel();
+            }
             auto display = Board::GetInstance().GetDisplay();
             display->UpdateStatusBar();
 
@@ -341,6 +367,7 @@ void Application::Run() {
 
 void Application::HandleNetworkConnectedEvent() {
     ESP_LOGI(TAG, "Network connected");
+    network_connected_ = true;
     auto state = GetDeviceState();
 
     if (state == kDeviceStateStarting || state == kDeviceStateWifiConfiguring) {
@@ -367,13 +394,15 @@ void Application::HandleNetworkConnectedEvent() {
 }
 
 void Application::HandleNetworkDisconnectedEvent() {
-    // Close current conversation when network disconnected
+    network_connected_ = false;
+    preconnected_idle_channel_ = false;
+    // Close current conversation or idle preconnected channel when network disconnected
     auto state = GetDeviceState();
     if (state == kDeviceStateNotifying) {
         StopNotification();
     }
-    if (state == kDeviceStateConnecting || state == kDeviceStateListening ||
-        state == kDeviceStateSpeaking) {
+    if (protocol_ && (state == kDeviceStateConnecting || state == kDeviceStateListening ||
+                      state == kDeviceStateSpeaking || protocol_->IsAudioChannelOpened())) {
         ESP_LOGI(TAG, "Closing audio channel due to network disconnection");
         protocol_->CloseAudioChannel();
     }
@@ -598,6 +627,7 @@ void Application::InitializeProtocol() {
     auto codec = board.GetAudioCodec();
 
     display->SetStatus(Lang::Strings::LOADING_PROTOCOL);
+    preconnected_idle_channel_ = false;
 
     // Prefer WebSocket where the MQTT protocol's UDP audio was found blocked
     bool udp_blocked = ota_->HasWebsocketConfig() && MqttProtocol::IsUdpBlockedOnThisNetwork();
@@ -613,6 +643,11 @@ void Application::InitializeProtocol() {
     protocol_->OnConnected([this]() { DismissAlert(); });
 
     protocol_->OnNetworkError([this](const std::string& message) {
+        if (preconnect_in_progress_.load(std::memory_order_acquire)) {
+            ESP_LOGW(TAG, "Ignoring network error during audio channel preconnect: %s",
+                     message.c_str());
+            return;
+        }
         last_error_message_ = message;
         xEventGroupSetBits(event_group_, MAIN_EVENT_ERROR);
     });
@@ -621,23 +656,30 @@ void Application::InitializeProtocol() {
         std::unique_lock<std::mutex> lock(tts_buffer_mutex_);
         // Keep buffering until the decoder reset and FIFO drain have both finished.
         if (tts_start_pending_) {
+            MarkTurnFirstAudioRx();
             if (pending_tts_packets_.size() < kTtsStartupFrames) {
                 if (pending_tts_packets_.empty()) {
                     pending_tts_packets_.reserve(kTtsStartupFrames);
                 }
                 pending_tts_packets_.push_back(std::move(packet));
-            } else if (!tts_overflow_logged_) {
-                tts_overflow_logged_ = true;
-                lock.unlock();
-                ESP_LOGW(TAG, "TTS startup buffer full");
+            } else {
+                ++tts_startup_drop_count_;
+                if (!tts_overflow_logged_) {
+                    tts_overflow_logged_ = true;
+                    lock.unlock();
+                    ESP_LOGW(TAG, "TTS startup buffer full");
+                }
             }
         } else if (tts_accepting_ && GetDeviceState() == kDeviceStateSpeaking) {
+            MarkTurnFirstAudioRx();
             audio_service_.PushPacketToDecodeQueue(std::move(packet));
         }
     });
 
     protocol_->OnAudioChannelOpened([this, codec, &board]() {
-        board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
+        if (!preconnect_in_progress_.load(std::memory_order_acquire)) {
+            board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
+        }
         if (protocol_->server_sample_rate() != codec->output_sample_rate()) {
             ESP_LOGW(TAG,
                      "Server sample rate %d does not match device output sample rate %d, "
@@ -650,6 +692,7 @@ void Application::InitializeProtocol() {
         CancelTts();
         board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
         Schedule([this]() {
+            preconnected_idle_channel_ = false;
             auto display = Board::GetInstance().GetDisplay();
             display->SetChatMessage("system", "");
             SetDeviceState(kDeviceStateIdle);
@@ -722,7 +765,9 @@ void Application::InitializeProtocol() {
                             audio_service_.EnableVoiceProcessing(false);
                             audio_service_.EnableWakeWordDetection(audio_service_.IsAfeWakeWord());
                         }
+                        MarkTurnSpeechEnd(false);
                         audio_service_.ResetDecoder();
+                        audio_service_.SetTtsPlaybackActive(true);
                     }
                     std::lock_guard<std::mutex> lock(tts_buffer_mutex_);
                     if (epoch != tts_epoch_ || !tts_start_pending_) {
@@ -752,6 +797,7 @@ void Application::InitializeProtocol() {
                         }
                         tts_accepting_ = false;
                     }
+                    audio_service_.SetTtsPlaybackActive(false);
                     if (GetDeviceState() == kDeviceStateSpeaking) {
                         if (listening_mode_ == kListeningModeManualStop) {
                             SetDeviceState(kDeviceStateIdle);
@@ -900,6 +946,50 @@ void Application::StartListening() { xEventGroupSetBits(event_group_, MAIN_EVENT
 
 void Application::StopListening() { xEventGroupSetBits(event_group_, MAIN_EVENT_STOP_LISTENING); }
 
+void Application::PreconnectAudioChannel() {
+    const int64_t now_us = esp_timer_get_time();
+    const int64_t last_us = last_preconnect_us_.load(std::memory_order_relaxed);
+    if (last_us > 0 && (now_us - last_us) < kPreconnectCooldownUs) {
+        return;
+    }
+    if (preconnect_pending_.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    Schedule([this]() {
+        preconnect_pending_.store(false, std::memory_order_release);
+        HandlePreconnectAudioChannel();
+    });
+}
+
+void Application::HandlePreconnectAudioChannel() {
+    if (GetDeviceState() != kDeviceStateIdle || !network_connected_ || !protocol_ ||
+        protocol_->IsAudioChannelOpened()) {
+        return;
+    }
+    const int64_t now_us = esp_timer_get_time();
+    const int64_t last_us = last_preconnect_us_.load(std::memory_order_relaxed);
+    if (last_us > 0 && (now_us - last_us) < kPreconnectCooldownUs) {
+        return;
+    }
+    last_preconnect_us_.store(now_us, std::memory_order_relaxed);
+
+    ESP_LOGI(TAG, "Preconnecting audio channel");
+    preconnect_in_progress_.store(true, std::memory_order_release);
+    const bool opened = protocol_->OpenAudioChannel();
+    preconnect_in_progress_.store(false, std::memory_order_release);
+    const int64_t finish_us = esp_timer_get_time();
+    last_preconnect_us_.store(finish_us, std::memory_order_relaxed);
+
+    if (opened) {
+        preconnected_idle_channel_ = true;
+        preconnect_opened_us_ = finish_us;
+        ESP_LOGI(TAG, "Audio channel preconnected in %ld ms",
+                 static_cast<long>((finish_us - now_us) / 1000));
+    } else {
+        ESP_LOGW(TAG, "Audio channel preconnect failed");
+    }
+}
+
 void Application::HandleToggleChatEvent() {
     auto state = GetDeviceState();
 
@@ -925,6 +1015,7 @@ void Application::HandleToggleChatEvent() {
     }
 
     if (state == kDeviceStateIdle) {
+        BeginTurnMetrics();
         ListeningMode mode = GetDefaultListeningMode();
         if (!protocol_->IsAudioChannelOpened()) {
             SetDeviceState(kDeviceStateConnecting);
@@ -932,6 +1023,7 @@ void Application::HandleToggleChatEvent() {
             Schedule([this, mode]() { ContinueOpenAudioChannel(mode); });
             return;
         }
+        MarkTurnChannelOpen();
         SetListeningMode(mode);
     } else if (state == kDeviceStateSpeaking) {
         AbortSpeaking(kAbortReasonNone);
@@ -959,6 +1051,7 @@ void Application::ContinueOpenAudioChannel(ListeningMode mode) {
         }
     }
 
+    MarkTurnChannelOpen();
     SetListeningMode(mode);
 }
 
@@ -984,15 +1077,19 @@ void Application::HandleStartListeningEvent() {
     }
 
     if (state == kDeviceStateIdle) {
+        BeginTurnMetrics();
         if (!protocol_->IsAudioChannelOpened()) {
             SetDeviceState(kDeviceStateConnecting);
             // Schedule to let the state change be processed first (UI update)
             Schedule([this]() { ContinueOpenAudioChannel(kListeningModeManualStop); });
             return;
         }
+        MarkTurnChannelOpen();
         SetListeningMode(kListeningModeManualStop);
     } else if (state == kDeviceStateSpeaking) {
         AbortSpeaking(kAbortReasonNone);
+        BeginTurnMetrics();
+        MarkTurnChannelOpen();
         SetListeningMode(kListeningModeManualStop);
     }
 }
@@ -1006,6 +1103,7 @@ void Application::HandleStopListeningEvent() {
         StopAudioTesting();
         return;
     } else if (state == kDeviceStateListening) {
+        MarkTurnSpeechEnd(true);
         if (protocol_) {
             protocol_->SendStopListening();
         }
@@ -1136,6 +1234,8 @@ void Application::HandleWakeWordDetectedEvent() {
         BeginWakeWordInvoke(wake_word);
     } else if (state == kDeviceStateSpeaking || state == kDeviceStateListening) {
         AbortSpeaking(kAbortReasonWakeWordDetected);
+        BeginTurnMetrics();
+        MarkTurnChannelOpen();
         // Clear send queue to avoid sending residues to server
         while (audio_service_.PopPacketFromSendQueue())
             ;
@@ -1159,6 +1259,7 @@ void Application::HandleWakeWordDetectedEvent() {
 
 void Application::BeginWakeWordInvoke(const std::string& wake_word) {
     // Must run in the main task with the device in idle state
+    BeginTurnMetrics();
     audio_service_.EncodeWakeWord();
 
     // Always pass through the connecting state, even if the audio channel is
@@ -1201,6 +1302,7 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
         }
     }
 
+    MarkTurnChannelOpen();
     ESP_LOGI(TAG, "Wake word detected: %s", wake_word.c_str());
 #if CONFIG_SEND_WAKE_WORD_DATA
     // Encode and send the wake word data to the server
@@ -1221,6 +1323,9 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
 void Application::HandleStateChangedEvent() {
     DeviceState new_state = state_machine_.GetState();
     clock_ticks_ = 0;
+    if (new_state != kDeviceStateIdle) {
+        preconnected_idle_channel_ = false;
+    }
     // Any state change invalidates a pending deferred listening start;
     // the Listening case below re-arms it when needed.
     pending_listening_start_ = false;
@@ -1374,6 +1479,11 @@ void Application::StartListeningAudio() {
         return;
     }
 
+    if (IsTurnMetricsLogged()) {
+        BeginTurnMetrics();
+        MarkTurnChannelOpen();
+    }
+
     // Send the start listening command
     protocol_->SendStartListening(listening_mode_);
     audio_service_.EnableVoiceProcessing(true);
@@ -1472,6 +1582,7 @@ void Application::Schedule(std::function<void()>&& callback) {
 }
 
 uint32_t Application::BeginTts() {
+    ResetTurnPlaybackMetrics();
     std::lock_guard<std::mutex> lock(tts_buffer_mutex_);
     ClearTtsBufferLocked();
     tts_accepting_ = false;
@@ -1486,11 +1597,97 @@ void Application::ClearTtsBufferLocked() {
 }
 
 void Application::CancelTts() {
-    std::lock_guard<std::mutex> lock(tts_buffer_mutex_);
-    // Preserve a queued stop for this utterance. Only a new start supersedes it.
-    tts_start_pending_ = false;
-    tts_accepting_ = false;
-    ClearTtsBufferLocked();
+    {
+        std::lock_guard<std::mutex> lock(tts_buffer_mutex_);
+        // Preserve a queued stop for this utterance. Only a new start supersedes it.
+        tts_start_pending_ = false;
+        tts_accepting_ = false;
+        ClearTtsBufferLocked();
+    }
+    audio_service_.CancelTtsPlayback();
+}
+
+void Application::BeginTurnMetrics() {
+    const int64_t now_us = esp_timer_get_time();
+    turn_metrics_.wake_or_start_us.store(now_us, std::memory_order_relaxed);
+    turn_metrics_.channel_open_us.store(0, std::memory_order_relaxed);
+    turn_metrics_.speech_end_us.store(0, std::memory_order_relaxed);
+    turn_metrics_.first_audio_rx_us.store(0, std::memory_order_relaxed);
+    turn_metrics_.first_pcm_out_us.store(0, std::memory_order_relaxed);
+    turn_metrics_.logged.store(false, std::memory_order_release);
+}
+
+void Application::MarkTurnChannelOpen() {
+    if (turn_metrics_.wake_or_start_us.load(std::memory_order_relaxed) > 0 &&
+        turn_metrics_.channel_open_us.load(std::memory_order_relaxed) == 0) {
+        turn_metrics_.channel_open_us.store(esp_timer_get_time(), std::memory_order_relaxed);
+    }
+}
+
+void Application::MarkTurnSpeechEnd(bool overwrite) {
+    if (overwrite || turn_metrics_.speech_end_us.load(std::memory_order_relaxed) == 0) {
+        turn_metrics_.speech_end_us.store(esp_timer_get_time(), std::memory_order_relaxed);
+    }
+}
+
+void Application::MarkTurnFirstAudioRx() {
+    if (turn_metrics_.first_audio_rx_us.load(std::memory_order_relaxed) == 0) {
+        int64_t expected = 0;
+        turn_metrics_.first_audio_rx_us.compare_exchange_strong(expected, esp_timer_get_time(),
+                                                                std::memory_order_acq_rel);
+    }
+}
+
+void Application::ResetTurnPlaybackMetrics() {
+    if (turn_metrics_.logged.load(std::memory_order_acquire)) {
+        turn_metrics_.wake_or_start_us.store(0, std::memory_order_relaxed);
+        turn_metrics_.channel_open_us.store(0, std::memory_order_relaxed);
+        turn_metrics_.speech_end_us.store(0, std::memory_order_relaxed);
+    }
+    turn_metrics_.first_audio_rx_us.store(0, std::memory_order_relaxed);
+    turn_metrics_.first_pcm_out_us.store(0, std::memory_order_relaxed);
+    turn_metrics_.logged.store(false, std::memory_order_release);
+}
+
+bool Application::IsTurnMetricsLogged() const {
+    return turn_metrics_.logged.load(std::memory_order_acquire);
+}
+
+void Application::LogTurnMetrics() {
+    if (turn_metrics_.logged.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+
+    const int64_t wake_or_start_us = turn_metrics_.wake_or_start_us.load(std::memory_order_relaxed);
+    const int64_t channel_open_us = turn_metrics_.channel_open_us.load(std::memory_order_relaxed);
+    const int64_t speech_end_us = turn_metrics_.speech_end_us.load(std::memory_order_relaxed);
+    const int64_t first_audio_rx_us =
+        turn_metrics_.first_audio_rx_us.load(std::memory_order_relaxed);
+    const int64_t first_pcm_out_us = turn_metrics_.first_pcm_out_us.load(std::memory_order_relaxed);
+
+    auto delta_ms = [](int64_t start_us, int64_t end_us) -> long {
+        if (start_us <= 0 || end_us <= 0 || end_us < start_us) {
+            return -1;
+        }
+        return static_cast<long>((end_us - start_us) / 1000);
+    };
+
+    uint32_t startup_drops = 0;
+    {
+        std::lock_guard<std::mutex> lock(tts_buffer_mutex_);
+        startup_drops = tts_startup_drop_count_;
+    }
+    const uint32_t underruns = audio_service_.GetPlaybackUnderrunCount();
+    const uint32_t drops = audio_service_.GetDecodeDropCount() + startup_drops;
+
+    ESP_LOGI(
+        TAG,
+        "Turn latency(ms): open=%ld listen=%ld rx=%ld decode=%ld e2e=%ld total=%ld "
+        "(underrun=%lu drop=%lu)",
+        delta_ms(wake_or_start_us, channel_open_us), delta_ms(channel_open_us, speech_end_us),
+        delta_ms(speech_end_us, first_audio_rx_us), delta_ms(first_audio_rx_us, first_pcm_out_us),
+        delta_ms(speech_end_us, first_pcm_out_us), delta_ms(wake_or_start_us, first_pcm_out_us),
+        static_cast<unsigned long>(underruns), static_cast<unsigned long>(drops));
 }
 
 void Application::AbortSpeaking(AbortReason reason) {
@@ -1503,6 +1700,8 @@ void Application::AbortSpeaking(AbortReason reason) {
 }
 
 void Application::SetListeningMode(ListeningMode mode) {
+    preconnected_idle_channel_ = false;
+    Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
     listening_mode_ = mode;
     SetDeviceState(kDeviceStateListening);
 }

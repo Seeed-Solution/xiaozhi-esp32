@@ -1099,8 +1099,33 @@ config USE_AUDIO_PROCESSOR
     depends on (IDF_TARGET_ESP32S3 || IDF_TARGET_ESP32P4 || IDF_TARGET_ESP32S31) && SPIRAM
     help
         Enable the shared AFE uplink path with AEC and VAD. Noise suppression
-        is not enabled because this project does not provide an NSNet model.
+        is disabled by default unless AUDIO_AFE_NS_ENABLE is set.
         Requires ESP32-S3, ESP32-P4, or ESP32-S31 with PSRAM.
+
+config AUDIO_AFE_NS_ENABLE
+    bool "Enable AFE Noise Suppression (NS)"
+    default n
+    depends on (IDF_TARGET_ESP32S3 || IDF_TARGET_ESP32P4 || IDF_TARGET_ESP32S31) && SPIRAM
+    help
+        Enable noise suppression (NS) in the ESP-SR AFE pipeline.
+        Disabled by default to preserve existing behavior and avoid extra CPU/memory overhead.
+
+config AUDIO_AFE_AGC_ENABLE
+    bool "Enable AFE Automatic Gain Control (AGC)"
+    default n
+    depends on (IDF_TARGET_ESP32S3 || IDF_TARGET_ESP32P4 || IDF_TARGET_ESP32S31) && SPIRAM
+    help
+        Enable automatic gain control (AGC) in the ESP-SR AFE pipeline.
+        Disabled by default to preserve existing behavior.
+
+config AUDIO_AFE_VAD_MODE
+    int "AFE VAD Mode (0..4)"
+    range 0 4
+    default 0
+    depends on (IDF_TARGET_ESP32S3 || IDF_TARGET_ESP32P4 || IDF_TARGET_ESP32S31) && SPIRAM
+    help
+        Aggressiveness mode for ESP-SR AFE VAD (0 = VAD_MODE_0 to 4 = VAD_MODE_4).
+        Higher values filter non-speech more aggressively. Default is 0.
 
 config USE_DEVICE_AEC
     bool "Enable Device-Side AEC"

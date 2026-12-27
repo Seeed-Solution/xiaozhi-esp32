@@ -90,6 +90,8 @@ struct AudioServiceCallbacks {
     // Fired when the decode/playback queues and their in-flight work are drained.
     std::function<void(void)> on_playback_drained;
     std::function<void(uint32_t playback_id, uint32_t media_position_ms)> on_playback_progress;
+    // Fired from AudioOutputTask (non-blocking, no heap alloc) on the first decoded TTS PCM frame.
+    std::function<void(int64_t pcm_out_us)> on_first_pcm_out;
 };
 
 enum AudioTaskType {
@@ -155,6 +157,14 @@ public:
     bool ReadAudioData(std::vector<int16_t>& data, int sample_rate, int samples);
     void ResetDecoder();
     void SetModelsList(srmodel_list_t* models_list);
+    void SetTtsPlaybackActive(bool active);
+    void CancelTtsPlayback();
+    uint32_t GetPlaybackUnderrunCount() const {
+        return playback_underrun_count_.load(std::memory_order_relaxed);
+    }
+    uint32_t GetDecodeDropCount() const {
+        return decode_drop_count_.load(std::memory_order_relaxed);
+    }
 
 private:
     AudioCodec* codec_ = nullptr;
@@ -203,6 +213,12 @@ private:
     bool output_in_flight_ = false;
     bool playback_drained_notified_ = true;
     uint32_t playback_generation_ = 0;
+    bool tts_playback_active_ = false;
+    bool tts_frame_played_ = false;
+    bool tts_playback_starved_ = false;
+    std::atomic<bool> waiting_first_pcm_out_{false};
+    std::atomic<uint32_t> playback_underrun_count_{0};
+    std::atomic<uint32_t> decode_drop_count_{0};
     // For server AEC
     FixedQueue<uint32_t, MAX_TIMESTAMPS_IN_QUEUE> timestamp_queue_;
 

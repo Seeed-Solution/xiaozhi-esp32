@@ -30,6 +30,7 @@ class StartupAssetsTests(unittest.TestCase):
             "void Application::CheckAssetsVersion()",
         ))
         platform = r'''
+            #include <atomic>
             #include <cassert>
             #include <cstdint>
             #include <cstdio>
@@ -48,7 +49,7 @@ class StartupAssetsTests(unittest.TestCase):
                 MAIN_EVENT_SEND_AUDIO, MAIN_EVENT_WAKE_WORD_DETECTED,
                 MAIN_EVENT_VAD_CHANGE, MAIN_EVENT_PLAYBACK_DRAINED,
                 MAIN_EVENT_STATE_CHANGED, MAIN_EVENT_NETWORK_DISCONNECTED,
-                MAIN_EVENT_NETWORK_CONNECTED,
+                MAIN_EVENT_NETWORK_CONNECTED, MAIN_EVENT_TURN_METRICS_READY,
             };
             enum DeviceState { kDeviceStateStarting, kDeviceStateUpgrading,
                                kDeviceStateActivating };
@@ -123,6 +124,7 @@ class StartupAssetsTests(unittest.TestCase):
                 std::function<void(const std::string&)> on_wake_word_detected;
                 std::function<void(bool)> on_vad_change;
                 std::function<void(unsigned, unsigned)> on_playback_progress;
+                std::function<void(int64_t)> on_first_pcm_out;
             };
             class AudioService {
             public:
@@ -171,6 +173,7 @@ class StartupAssetsTests(unittest.TestCase):
                 StateMachine state_machine_;
                 int event_group_ = 0, clock_timer_handle_ = 0;
                 bool assets_version_checked_ = false;
+                struct { std::atomic<int64_t> first_pcm_out_us{0}; } turn_metrics_;
                 void Initialize();
                 void CheckAssetsVersion();
                 void SetDeviceState(DeviceState) {}

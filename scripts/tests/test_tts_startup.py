@@ -84,6 +84,8 @@ struct Application {
         bool IsAfeWakeWord(){return true;}
         void EnableVoiceProcessing(bool value){mic=value; events+="mic ";}
         void EnableWakeWordDetection(bool value){wake=value; events+="wake ";}
+        void SetTtsPlaybackActive(bool){}
+        void CancelTtsPlayback(){}
         void ResetDecoder(){events+="reset ";frames.clear();proto.send(3);}
         void PushPacketToDecodeQueue(Packet p){
             events+="frame ";
@@ -93,6 +95,12 @@ struct Application {
     void Schedule(std::function<void()> fn){jobs.push_back(fn);}
     void drain(){while(!jobs.empty()){auto f=jobs.front(); jobs.pop_front(); f();}}
     bool aborted_=false;
+    void BeginTurnMetrics(){}
+    void MarkTurnChannelOpen(){}
+    void MarkTurnSpeechEnd(bool){}
+    void MarkTurnFirstAudioRx(){}
+    void ResetTurnPlaybackMetrics(){}
+    bool IsTurnMetricsLogged() const {return false;}
     int GetDeviceState(){return device_state_;}
     bool SetDeviceState(int s){
         device_state_=s;

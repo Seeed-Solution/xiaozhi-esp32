@@ -180,6 +180,10 @@ void AudioService::Stop() {
     {
         std::lock_guard<std::mutex> lock(audio_queue_mutex_);
         ++playback_generation_;
+        tts_playback_active_ = false;
+        tts_frame_played_ = false;
+        tts_playback_starved_ = false;
+        waiting_first_pcm_out_.store(false, std::memory_order_release);
         audio_encode_queue_.clear();
         audio_decode_queue_.clear();
         audio_playback_queue_.clear();
@@ -293,10 +297,11 @@ void AudioService::AudioInputTask() {
             std::vector<int16_t> data;
             int samples = OPUS_FRAME_DURATION_MS * 16000 / 1000;
             if (ReadAudioData(data, 16000, samples)) {
-                // If input channels is 2, we need to fetch the left channel data
-                if (codec_->input_channels() == 2) {
-                    auto mono_data = std::vector<int16_t>(data.size() / 2);
-                    for (size_t i = 0, j = 0; i < mono_data.size(); ++i, j += 2) {
+                // If input has multiple channels (e.g., 2ch MR or 3ch MMR), extract channel 0
+                const int channels = codec_->input_channels();
+                if (channels > 1) {
+                    auto mono_data = std::vector<int16_t>(data.size() / channels);
+                    for (size_t i = 0, j = 0; i < mono_data.size(); ++i, j += channels) {
                         mono_data[i] = data[j];
                     }
                     data = std::move(mono_data);
@@ -335,6 +340,16 @@ void AudioService::AudioOutputTask() {
         auto task = std::move(audio_playback_queue_.front());
         audio_playback_queue_.pop_front();
         output_in_flight_ = true;
+        const bool is_tts_frame = (task.playback_id == 0);
+        if (is_tts_frame) {
+            if (tts_playback_starved_ && tts_playback_active_) {
+                playback_underrun_count_.fetch_add(1, std::memory_order_relaxed);
+                tts_playback_starved_ = false;
+            }
+            if (tts_playback_active_) {
+                tts_frame_played_ = true;
+            }
+        }
         audio_queue_cv_.notify_all();
         lock.unlock();
 
@@ -346,6 +361,13 @@ void AudioService::AudioOutputTask() {
 
         if (task.playback_id != 0 && callbacks_.on_playback_progress) {
             callbacks_.on_playback_progress(task.playback_id, task.media_position_ms);
+        }
+
+        if (is_tts_frame && waiting_first_pcm_out_.load(std::memory_order_relaxed) &&
+            waiting_first_pcm_out_.exchange(false, std::memory_order_acq_rel)) {
+            if (callbacks_.on_first_pcm_out) {
+                callbacks_.on_first_pcm_out(esp_timer_get_time());
+            }
         }
 
         codec_->OutputData(task.pcm);
@@ -365,6 +387,10 @@ void AudioService::AudioOutputTask() {
             timestamp_queue_.push_back(task.timestamp);
         }
 #endif
+        if (is_tts_frame && tts_playback_active_ && tts_frame_played_ &&
+            audio_playback_queue_.empty()) {
+            tts_playback_starved_ = true;
+        }
         output_in_flight_ = false;
         notify_drained = MarkPlaybackDrainedLocked();
         audio_queue_cv_.notify_all();
@@ -628,6 +654,7 @@ bool AudioService::PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> pa
                        audio_decode_queue_.size() < MAX_DECODE_PACKETS_IN_QUEUE;
             });
         } else {
+            decode_drop_count_.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
     }
@@ -846,6 +873,10 @@ void AudioService::ResetDecoder() {
     {
         std::lock_guard<std::mutex> lock(audio_queue_mutex_);
         ++playback_generation_;
+        tts_playback_active_ = false;
+        tts_frame_played_ = false;
+        tts_playback_starved_ = false;
+        waiting_first_pcm_out_.store(false, std::memory_order_release);
         std::unique_lock<std::mutex> decoder_lock(decoder_mutex_);
         if (opus_decoder_ != nullptr) {
             esp_opus_dec_reset(opus_decoder_);
@@ -861,6 +892,27 @@ void AudioService::ResetDecoder() {
     if (notify_drained && callbacks_.on_playback_drained) {
         callbacks_.on_playback_drained();
     }
+}
+
+void AudioService::SetTtsPlaybackActive(bool active) {
+    std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+    if (active) {
+        tts_playback_active_ = true;
+        tts_frame_played_ = false;
+        tts_playback_starved_ = false;
+        waiting_first_pcm_out_.store(true, std::memory_order_release);
+    } else {
+        tts_playback_active_ = false;
+        tts_playback_starved_ = false;
+    }
+}
+
+void AudioService::CancelTtsPlayback() {
+    std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+    tts_playback_active_ = false;
+    tts_frame_played_ = false;
+    tts_playback_starved_ = false;
+    waiting_first_pcm_out_.store(false, std::memory_order_release);
 }
 
 bool AudioService::IsPlaybackDrainedLocked() const {
