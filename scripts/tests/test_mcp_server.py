@@ -31,6 +31,7 @@ class McpServerTest(unittest.TestCase):
                 #define _APPLICATION_H_
                 #define SETTINGS_H
                 #define BOARD_NAME "host-test"
+                #include <cstdint>
                 #include <cstdlib>
                 #include <cstring>
                 #include <functional>
