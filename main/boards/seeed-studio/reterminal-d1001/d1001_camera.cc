@@ -407,6 +407,7 @@ D1001Camera::~D1001Camera() {
 }
 
 void D1001Camera::SetExplainUrl(const std::string& url, const std::string& token) {
+    std::lock_guard<std::mutex> lock(explain_url_mutex_);
     explain_url_ = url;
     explain_token_ = token;
 }
@@ -420,7 +421,7 @@ bool D1001Camera::Capture() {
 
     if (!streaming_on_ || video_fd_ < 0) {
         ESP_LOGE(TAG, "Capture failed: camera did not initialize (streaming_on_=%d, video_fd_=%d)",
-                 streaming_on_, video_fd_);
+                 static_cast<int>(streaming_on_.load()), video_fd_);
         return false;
     }
 
@@ -949,7 +950,14 @@ bool D1001Camera::SetVFlip(bool enabled) {
  * @warning 如果摄像头缓冲区为空或网络连接失败，将返回错误信息
  */
 std::expected<std::string, std::string> D1001Camera::Explain(const std::string& question) {
-    return Explain(question, explain_url_, explain_token_);
+    std::string url;
+    std::string token;
+    {
+        std::lock_guard<std::mutex> lock(explain_url_mutex_);
+        url = explain_url_;
+        token = explain_token_;
+    }
+    return Explain(question, url, token);
 }
 
 std::expected<std::string, std::string> D1001Camera::Explain(const std::string& question,
@@ -1163,9 +1171,10 @@ bool D1001Camera::CaptureToJpeg(std::vector<uint8_t>& out) {
 
 bool D1001Camera::CaptureRaw(RawFrame& out) {
     std::lock_guard<std::recursive_mutex> lock(capture_mutex_);
+    const bool prev_preview = preview_enabled_;
     preview_enabled_ = false;
     bool ok = Capture();
-    preview_enabled_ = true;
+    preview_enabled_ = prev_preview;
     if (!ok || frame_.data == nullptr) {
         return false;
     }

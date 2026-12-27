@@ -18,6 +18,29 @@ struct FaceHit {
     int score = 0;     // 0-100
 };
 
+// Edge-triggered audio-channel preconnect gate for FaceService::WatchLoop().
+// Kept free of ESP-IDF dependencies so host tests can compile it directly.
+class FacePreconnectGate {
+public:
+    void Reset() { last_face_present_ = false; }
+
+    // Call once after DetectFaceLocal() returns and before RecognizeOnce().
+    // Returns true only on a false->true face transition while mode is active,
+    // the device is idle, and the detection state machine is in kIdle.
+    bool ShouldPreconnect(bool face_present, int mode, bool device_idle, bool detect_state_idle) {
+        if (mode == 0) {
+            last_face_present_ = false;
+            return false;
+        }
+        const bool rising_edge = face_present && !last_face_present_;
+        last_face_present_ = face_present;
+        return rising_edge && device_idle && detect_state_idle;
+    }
+
+private:
+    bool last_face_present_ = false;
+};
+
 // Face recognition backed by an external HTTP endpoint (the D1001 has no
 // NPU). Mirrors the SenseCAP Watcher port's detection state machine
 // (IDLE -> VALIDATING -> wake -> COOLDOWN) but sends JPEG frames to a

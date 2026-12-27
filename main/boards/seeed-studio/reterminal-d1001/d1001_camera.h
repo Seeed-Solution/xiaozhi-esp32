@@ -2,6 +2,7 @@
 #include "sdkconfig.h"
 
 #include <lvgl.h>
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -34,7 +35,7 @@ private:
     uint16_t sensor_height_ = 0;
 #endif  // CONFIG_XIAOZHI_ENABLE_ROTATE_CAMERA_IMAGE
     int video_fd_ = -1;
-    bool streaming_on_ = false;
+    std::atomic<bool> streaming_on_{false};
     bool preview_enabled_ = true;
     std::recursive_mutex capture_mutex_;
     struct MmapBuffer {
@@ -42,6 +43,9 @@ private:
         size_t length = 0;
     };
     std::vector<MmapBuffer> mmap_buffers_;
+    // Guards explain_url_/explain_token_ only; kept separate from
+    // capture_mutex_ so protocol-thread updates never block behind uploads.
+    std::mutex explain_url_mutex_;
     std::string explain_url_;
     std::string explain_token_;
     std::thread encoder_thread_;
@@ -54,7 +58,11 @@ public:
     virtual bool Capture();
     // Suppresses the on-screen preview during background captures (face
     // service); take_photo keeps the preview.
-    void SetPreviewEnabled(bool enabled) { preview_enabled_ = enabled; }
+    void SetPreviewEnabled(bool enabled) {
+        std::lock_guard<std::recursive_mutex> lock(capture_mutex_);
+        preview_enabled_ = enabled;
+    }
+    bool SupportsBackgroundCapture() const override { return true; }
 
     // Silent capture exposing the raw frame for on-device inference. The
     // pointers stay valid until the next capture.
