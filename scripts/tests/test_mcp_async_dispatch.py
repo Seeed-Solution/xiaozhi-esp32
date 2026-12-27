@@ -1,11 +1,11 @@
-"""Host C++23 tests for real async MCP tool dispatch, sleep guard, and preconnect backoff.
+"""Host C++23 tests for real async MCP tool dispatch, session isolation, sleep guard,
+OTA/reboot wait bounds, and preconnect backoff.
 
-Compiles real production main/mcp_server.cc and main/mcp_tools.cc (with real std::thread
-backing xTaskCreate), plus real main/application.cc slices for CanEnterSleepMode() and
-preconnect failure backoff, under BOTH ASan+UBSan and TSan.
+Compiles real production main/mcp_server.cc, main/mcp_tools.cc (with real std::thread
+backing xTaskCreate), and real production main/application.cc function bodies under
+BOTH ASan+UBSan and TSan.
 """
 
-import json
 import os
 from pathlib import Path
 import shlex
@@ -42,9 +42,16 @@ def find_compiler():
     return compiler
 
 
-def write_mcp_stubs(build: Path):
+def write_mcp_stubs(build: Path, app_cc: str):
+    advance_gen_fn = extract_block(app_cc, "void Application::AdvanceAudioSessionGeneration()")
+    close_channel_fn = extract_block(app_cc, "void Application::CloseAudioChannel()")
+    send_for_session_fn = extract_block(
+        app_cc, "bool Application::SendMcpMessageForSession("
+    )
+    send_mcp_fn = extract_block(app_cc, "void Application::SendMcpMessage(std::string payload)")
+
     stubs = {
-        "platform.h": r"""
+        "platform.h": f"""
             #pragma once
             #define _APPLICATION_H_
             #define SETTINGS_H
@@ -58,114 +65,189 @@ def write_mcp_stubs(build: Path):
             #include <cstring>
             #include <deque>
             #include <functional>
+            #include <memory>
             #include <mutex>
             #include <string>
             #include <thread>
             #include <utility>
             #include <vector>
 
-            struct HeapMock {
-                std::atomic<size_t> largest_free_block{64 * 1024};
-                std::atomic<size_t> free_internal{128 * 1024};
-            };
-            inline HeapMock& GetHeapMock() {
+            struct HeapMock {{
+                std::atomic<size_t> largest_free_block{{64 * 1024}};
+                std::atomic<size_t> free_internal{{128 * 1024}};
+            }};
+            inline HeapMock& GetHeapMock() {{
                 static HeapMock mock;
                 return mock;
-            }
+            }}
 
-            class Application {
+            struct HostProtocol {{
+                std::thread::id main_thread_id = std::this_thread::get_id();
+                bool opened = false;
+                bool assert_open_on_send = false;
+                bool emit_close_callback = false;
+                int close_calls = 0;
+                std::function<void()> on_closed;
+                std::vector<std::string> sent_payloads;
+
+                bool IsAudioChannelOpened() const {{ return opened; }}
+                void CloseAudioChannel() {{
+                    ++close_calls;
+                    opened = false;
+                    if (emit_close_callback && on_closed) {{
+                        on_closed();
+                    }}
+                }}
+                void SendMcpMessage(const std::string& payload) {{
+                    if (std::this_thread::get_id() != main_thread_id) {{
+                        std::abort();
+                    }}
+                    if (assert_open_on_send && !opened) {{
+                        std::abort();
+                    }}
+                    sent_payloads.push_back(payload);
+                }}
+            }};
+
+            class Application {{
             public:
                 std::thread::id main_thread_id = std::this_thread::get_id();
                 std::mutex schedule_mu;
                 std::condition_variable schedule_cv;
                 std::deque<std::function<void()>> pending;
-                std::vector<std::string> default_replies;
-                std::atomic<bool> audio_channel_opened{false};
-                std::atomic<uint32_t> audio_session_generation{0};
+                std::function<void()> after_schedule_hook;
+                std::unique_ptr<HostProtocol> protocol_ = std::make_unique<HostProtocol>();
+                std::function<void(const std::string&)> mcp_broadcast_callback_;
+                std::atomic<uint32_t> audio_session_generation_{{0}};
 
-                static Application& GetInstance() {
+                static Application& GetInstance() {{
                     static Application app;
                     return app;
-                }
-                void Schedule(std::function<void()>&& fn) {
-                    {
+                }}
+                void Schedule(std::function<void()>&& fn) {{
+                    std::function<void()> hook;
+                    {{
                         std::lock_guard<std::mutex> lock(schedule_mu);
                         pending.push_back(std::move(fn));
-                    }
+                        hook = after_schedule_hook;
+                    }}
                     schedule_cv.notify_all();
-                }
-                bool DrainPending() {
+                    if (hook) {{
+                        hook();
+                    }}
+                }}
+                size_t PendingCount() {{
+                    std::lock_guard<std::mutex> lock(schedule_mu);
+                    return pending.size();
+                }}
+                bool DrainOne() {{
+                    std::function<void()> task;
+                    {{
+                        std::lock_guard<std::mutex> lock(schedule_mu);
+                        if (pending.empty()) {{
+                            return false;
+                        }}
+                        task = std::move(pending.front());
+                        pending.pop_front();
+                    }}
+                    task();
+                    return true;
+                }}
+                bool DrainPending() {{
                     std::deque<std::function<void()>> tasks;
-                    {
+                    {{
                         std::lock_guard<std::mutex> lock(schedule_mu);
                         tasks.swap(pending);
-                    }
+                    }}
                     bool ran = !tasks.empty();
-                    for (auto& task : tasks) {
+                    for (auto& task : tasks) {{
                         task();
-                    }
+                    }}
                     return ran;
-                }
-                void DrainAll() {
-                    while (DrainPending()) {
-                    }
-                }
+                }}
+                void DrainAll() {{
+                    while (DrainPending()) {{
+                    }}
+                }}
                 template <typename Pred>
-                bool WaitAndDrainUntil(Pred pred, int timeout_ms = 10000) {
+                bool WaitUntilPending(Pred pred, int timeout_ms = 10000) {{
                     auto deadline =
                         std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-                    while (true) {
+                    std::unique_lock<std::mutex> lock(schedule_mu);
+                    return schedule_cv.wait_until(lock, deadline, pred);
+                }}
+                template <typename Pred>
+                bool WaitAndDrainUntil(Pred pred, int timeout_ms = 10000) {{
+                    auto deadline =
+                        std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+                    while (true) {{
                         DrainAll();
-                        if (pred()) {
+                        if (pred()) {{
                             return true;
-                        }
+                        }}
                         std::unique_lock<std::mutex> lock(schedule_mu);
-                        if (pending.empty()) {
+                        if (pending.empty()) {{
                             schedule_cv.wait_until(
                                 lock, deadline,
-                                [&]() { return !pending.empty() || pred(); });
-                        }
+                                [&]() {{ return !pending.empty() || pred(); }});
+                        }}
                         if (pending.empty() && !pred() &&
-                            std::chrono::steady_clock::now() >= deadline) {
+                            std::chrono::steady_clock::now() >= deadline) {{
                             return false;
-                        }
-                    }
-                }
-                bool IsAudioChannelOpened() const {
-                    return audio_channel_opened.load(std::memory_order_acquire);
-                }
-                uint32_t GetAudioSessionGeneration() const {
-                    return audio_session_generation.load(std::memory_order_acquire);
-                }
-                void SendMcpMessage(std::string payload) {
-                    if (std::this_thread::get_id() != main_thread_id) {
-                        std::abort();
-                    }
-                    default_replies.push_back(std::move(payload));
-                }
-                void Reboot() { std::abort(); }
-                bool UpgradeFirmware(const std::string&) { std::abort(); }
-            };
+                        }}
+                    }}
+                }}
+                bool IsAudioChannelOpened() const {{
+                    return protocol_ && protocol_->IsAudioChannelOpened();
+                }}
+                uint32_t GetAudioSessionGeneration() const {{
+                    return audio_session_generation_.load(std::memory_order_acquire);
+                }}
+                void OpenTestSession() {{
+                    if (!protocol_) {{
+                        protocol_ = std::make_unique<HostProtocol>();
+                    }}
+                    protocol_->opened = true;
+                    AdvanceAudioSessionGeneration();
+                }}
+                void AdvanceAudioSessionGeneration();
+                void CloseAudioChannel();
+                bool SendMcpMessageForSession(const std::string& payload,
+                                              uint32_t expected_generation);
+                void SendMcpMessage(std::string payload);
+                void Reboot() {{ std::abort(); }}
+                bool UpgradeFirmware(const std::string&) {{ std::abort(); }}
+            }};
 
-            class TaskPriorityReset {
+            class TaskPriorityReset {{
             public:
-                explicit TaskPriorityReset(int) {}
-            };
+                explicit TaskPriorityReset(int) {{}}
+            }};
 
-            class Settings {
+            class Settings {{
             public:
-                Settings(const std::string&, bool = false) {}
-                int GetInt(const std::string&, int fallback) { return fallback; }
-                bool GetBool(const std::string&, bool fallback) { return fallback; }
-                std::string GetString(const std::string&, const std::string& fallback) {
+                Settings(const std::string&, bool = false) {{}}
+                int GetInt(const std::string&, int fallback) {{ return fallback; }}
+                bool GetBool(const std::string&, bool fallback) {{ return fallback; }}
+                std::string GetString(const std::string&, const std::string& fallback) {{
                     return fallback;
-                }
-                void SetInt(const std::string&, int) {}
-                void SetString(const std::string&, const std::string&) {}
-            };
+                }}
+                void SetInt(const std::string&, int) {{}}
+                void SetString(const std::string&, const std::string&) {{}}
+            }};
 
-            inline void vTaskDelay(int) { std::abort(); }
+            inline void vTaskDelay(int) {{ std::abort(); }}
             #define pdMS_TO_TICKS(value) (value)
+        """,
+        "app_real_methods.cc": f"""
+            #include "platform.h"
+            #include "esp_log.h"
+            #define TAG "AppRealHost"
+
+            {advance_gen_fn}
+            {close_channel_fn}
+            {send_for_session_fn}
+            {send_mcp_fn}
         """,
         "esp_system.h": r"""
             #pragma once
@@ -448,6 +530,10 @@ DRIVER_CC = r"""
 #include <thread>
 #include <vector>
 
+static_assert(requires(Application& a, const std::string& s) {
+    a.SendMcpMessageForSession(s, 0);
+});
+
 namespace {
 
 struct Latch {
@@ -578,6 +664,7 @@ int main() {
     auto& server = McpServer::GetInstance();
     auto& rt = TaskRuntime::GetInstance();
     auto& heap = GetHeapMock();
+    auto& replies = app.protocol_->sent_payloads;
     const auto main_tid = app.main_thread_id;
 
     // -----------------------------------------------------------------------
@@ -608,9 +695,9 @@ int main() {
     assert(rt.create_calls == 0);
     assert(sync_ran_on_main.load(std::memory_order_acquire));
     assert(!server.HasAsyncToolInFlight());
-    assert(app.default_replies.size() == 1);
-    assert(GetResultText(app.default_replies[0]) == "pong");
-    app.default_replies.clear();
+    assert(replies.size() == 1);
+    assert(GetResultText(replies[0]) == "pong");
+    replies.clear();
 
     // Launch blocked async tool.
     server.ParseMessage(MakeLegacyCall("2", "async.latch", R"({"tag":"first"})"));
@@ -628,17 +715,17 @@ int main() {
     server.ParseMessage(MakeLegacyCall("3", "sync.ping"));
     app.DrainAll();
     assert(main_event_processed);
-    assert(app.default_replies.size() == 1);
-    assert(GetIdRepr(app.default_replies[0]) == "3");
-    assert(GetResultText(app.default_replies[0]) == "pong");
-    assert(rt.create_calls == 1);  // Sync tool did not spawn a task.
+    assert(replies.size() == 1);
+    assert(GetIdRepr(replies[0]) == "3");
+    assert(GetResultText(replies[0]) == "pong");
+    assert(rt.create_calls == 1);
 
     latch.Release();
-    assert(app.WaitAndDrainUntil([&]() { return app.default_replies.size() == 2; }));
-    assert(GetIdRepr(app.default_replies[1]) == "2");
-    assert(GetResultText(app.default_replies[1]) == "done:first");
+    assert(app.WaitAndDrainUntil([&]() { return replies.size() == 2; }));
+    assert(GetIdRepr(replies[1]) == "2");
+    assert(GetResultText(replies[1]) == "done:first");
     WaitWorkerIdle();
-    app.default_replies.clear();
+    replies.clear();
 
     // -----------------------------------------------------------------------
     // 2. ID correlation, string & safe-int IDs, modern/legacy, tool errors,
@@ -662,41 +749,41 @@ int main() {
     server.ParseMessage(MakeLegacyCall("9007199254740991", "async.echo_or_err",
                                        R"({"text":"legacy boom","fail":true})"));
     app.DrainAll();
-    assert(app.WaitAndDrainUntil([&]() { return app.default_replies.size() == 3; }));
+    assert(app.WaitAndDrainUntil([&]() { return replies.size() == 3; }));
     WaitWorkerIdle();
 
-    assert(GetIdRepr(app.default_replies[0]) == "101");
-    assert(GetResultText(app.default_replies[0]) == big_text);
-    assert(!GetResultIsError(app.default_replies[0]));
+    assert(GetIdRepr(replies[0]) == "101");
+    assert(GetResultText(replies[0]) == big_text);
+    assert(!GetResultIsError(replies[0]));
 
-    assert(GetIdRepr(app.default_replies[1]) == R"("str-\"id\"-2")");
-    assert(GetResultText(app.default_replies[1]) == "modern-ok");
-    assert(!GetResultIsError(app.default_replies[1]));
+    assert(GetIdRepr(replies[1]) == R"("str-\"id\"-2")");
+    assert(GetResultText(replies[1]) == "modern-ok");
+    assert(!GetResultIsError(replies[1]));
     {
-        CJsonUniquePtr root(ParseJsonOrAbort(app.default_replies[1]));
+        CJsonUniquePtr root(ParseJsonOrAbort(replies[1]));
         auto* res = cJSON_GetObjectItemCaseSensitive(root.get(), "result");
         auto* rt_field = cJSON_GetObjectItemCaseSensitive(res, "resultType");
         assert(cJSON_IsString(rt_field) && std::string(rt_field->valuestring) == "complete");
     }
 
-    assert(GetIdRepr(app.default_replies[2]) == "9007199254740991");
+    assert(GetIdRepr(replies[2]) == "9007199254740991");
     {
         std::string msg;
-        assert(GetErrorCode(app.default_replies[2], &msg) == -32603);
+        assert(GetErrorCode(replies[2], &msg) == -32603);
         assert(msg == "legacy boom");
     }
-    app.default_replies.clear();
+    replies.clear();
 
     // Modern tool error format.
     server.ParseMessage(MakeModernCall(R"("modern-err")", "async.echo_or_err",
                                        R"({"text":"modern boom","fail":true})"));
     app.DrainAll();
-    assert(app.WaitAndDrainUntil([&]() { return app.default_replies.size() == 1; }));
+    assert(app.WaitAndDrainUntil([&]() { return replies.size() == 1; }));
     WaitWorkerIdle();
-    assert(GetIdRepr(app.default_replies[0]) == R"("modern-err")");
-    assert(GetResultIsError(app.default_replies[0]));
-    assert(GetResultText(app.default_replies[0]) == "modern boom");
-    app.default_replies.clear();
+    assert(GetIdRepr(replies[0]) == R"("modern-err")");
+    assert(GetResultIsError(replies[0]));
+    assert(GetResultText(replies[0]) == "modern boom");
+    replies.clear();
 
     // -----------------------------------------------------------------------
     // 3. Bounded queue: 1 in-flight + 2 waiting; 4th gets busy (legacy & modern);
@@ -729,47 +816,106 @@ int main() {
             return args["seq"].value<int>();
         });
 
-    // Request 1: in-flight (blocked on gate).
     server.ParseMessage(MakeLegacyCall("201", "async.serial", R"({"seq":1,"block":true})"));
     app.DrainAll();
     gate.WaitEntered();
 
-    // Requests 2 & 3: waiting in queue (2 slots).
     server.ParseMessage(MakeLegacyCall("202", "async.serial", R"({"seq":2})"));
     server.ParseMessage(MakeLegacyCall("203", "async.serial", R"({"seq":3})"));
-    // Requests 4 (legacy) & 5 (modern): exceed 1 + 2 bound -> busy!
     server.ParseMessage(MakeLegacyCall("204", "async.serial", R"({"seq":4})"));
     server.ParseMessage(MakeModernCall(R"("busy-modern")", "async.serial", R"({"seq":5})"));
     app.DrainAll();
 
-    // Both busy replies arrive immediately on main thread before gate is released!
-    assert(app.default_replies.size() == 2);
+    assert(replies.size() == 2);
     {
-        assert(GetIdRepr(app.default_replies[0]) == "204");
+        assert(GetIdRepr(replies[0]) == "204");
         std::string busy_msg;
-        assert(GetErrorCode(app.default_replies[0], &busy_msg) == -32603);
+        assert(GetErrorCode(replies[0], &busy_msg) == -32603);
         assert(busy_msg.find("busy") != std::string::npos);
 
-        assert(GetIdRepr(app.default_replies[1]) == R"("busy-modern")");
-        assert(GetResultIsError(app.default_replies[1]));
-        assert(GetResultText(app.default_replies[1]).find("busy") != std::string::npos);
+        assert(GetIdRepr(replies[1]) == R"("busy-modern")");
+        assert(GetResultIsError(replies[1]));
+        assert(GetResultText(replies[1]).find("busy") != std::string::npos);
     }
-    app.default_replies.clear();
+    replies.clear();
 
-    // Release gate -> 1, 2, 3 finish strictly serially in FIFO order.
     gate.Release();
-    assert(app.WaitAndDrainUntil([&]() { return app.default_replies.size() == 3; }));
+    assert(app.WaitAndDrainUntil([&]() { return replies.size() == 3; }));
     WaitWorkerIdle();
     assert((exec_order == std::vector<int>{1, 2, 3}));
     assert(max_in_tool.load(std::memory_order_acquire) == 1);
-    assert(GetIdRepr(app.default_replies[0]) == "201" && GetResultText(app.default_replies[0]) == "1");
-    assert(GetIdRepr(app.default_replies[1]) == "202" && GetResultText(app.default_replies[1]) == "2");
-    assert(GetIdRepr(app.default_replies[2]) == "203" && GetResultText(app.default_replies[2]) == "3");
-    app.default_replies.clear();
+    assert(GetIdRepr(replies[0]) == "201" && GetResultText(replies[0]) == "1");
+    assert(GetIdRepr(replies[1]) == "202" && GetResultText(replies[1]) == "2");
+    assert(GetIdRepr(replies[2]) == "203" && GetResultText(replies[2]) == "3");
+    replies.clear();
+
+    // -----------------------------------------------------------------------
+    // 3b. B2 deterministic regression test: execution slot MUST be released
+    //     BEFORE the result becomes visible to the main loop, even if the
+    //     worker is preempted immediately after Schedule().
+    // -----------------------------------------------------------------------
+    gate.Reset();
+    exec_order.clear();
+    Latch after_schedule_latch;
+
+    // Fill all 3 slots: #1 executing (blocked on gate), #2 and #3 waiting.
+    server.ParseMessage(MakeLegacyCall("251", "async.serial", R"({"seq":1,"block":true})"));
+    app.DrainAll();
+    gate.WaitEntered();
+    server.ParseMessage(MakeLegacyCall("252", "async.serial", R"({"seq":2})"));
+    server.ParseMessage(MakeLegacyCall("253", "async.serial", R"({"seq":3})"));
+    app.DrainAll();
+
+    // Pause the worker thread right AFTER it pushes #1's completion closure via Schedule(),
+    // before it can loop back to the top of AsyncWorkerLoop().
+    {
+        std::lock_guard<std::mutex> lock(app.schedule_mu);
+        app.after_schedule_hook = [main_tid, &after_schedule_latch]() {
+            if (std::this_thread::get_id() != main_tid) {
+                after_schedule_latch.EnterAndWait();
+            }
+        };
+    }
+
+    gate.Release();
+    after_schedule_latch.WaitEntered();
+    // #1's result is now visible on the main loop while worker is frozen right after Schedule().
+    assert(app.WaitAndDrainUntil([&]() { return replies.size() == 1; }));
+    assert(GetIdRepr(replies[0]) == "251");
+    assert(GetResultText(replies[0]) == "1");
+    replies.clear();
+
+    // Immediately dispatch #4 (slot freed by #1 -> MUST be accepted, NOT busy!)
+    // and #5 (3 unfinished: #2, #3, #4 -> MUST still get busy!).
+    server.ParseMessage(MakeLegacyCall("254", "async.serial", R"({"seq":4})"));
+    server.ParseMessage(MakeLegacyCall("255", "async.serial", R"({"seq":5})"));
+    app.DrainAll();
+    assert(replies.size() == 1);
+    assert(GetIdRepr(replies[0]) == "255");
+    {
+        std::string busy_msg;
+        assert(GetErrorCode(replies[0], &busy_msg) == -32603);
+        assert(busy_msg.find("busy") != std::string::npos);
+    }
+    replies.clear();
+
+    // Clear hook and release worker -> #2, #3, #4 finish cleanly in order.
+    {
+        std::lock_guard<std::mutex> lock(app.schedule_mu);
+        app.after_schedule_hook = nullptr;
+    }
+    after_schedule_latch.Release();
+    assert(app.WaitAndDrainUntil([&]() { return replies.size() == 3; }));
+    WaitWorkerIdle();
+    assert((exec_order == std::vector<int>{1, 2, 3, 4}));
+    assert(GetIdRepr(replies[0]) == "252" && GetResultText(replies[0]) == "2");
+    assert(GetIdRepr(replies[1]) == "253" && GetResultText(replies[1]) == "3");
+    assert(GetIdRepr(replies[2]) == "254" && GetResultText(replies[2]) == "4");
+    replies.clear();
 
     // -----------------------------------------------------------------------
     // 4. Stress loop: enqueue right around worker exit — zero lost requests,
-    //    zero overlapping workers, all replies on main thread.
+    //    zero false busy, zero overlapping workers, all replies on main thread.
     // -----------------------------------------------------------------------
     std::atomic<int> stress_overlap_cur{0};
     std::atomic<int> stress_overlap_max{0};
@@ -796,27 +942,27 @@ int main() {
                                            std::string(R"({"n":)") + std::to_string(i) + "}"));
         app.DrainPending();
         if (i % 3 == 0) {
-            // Let the worker finish or race its exit right as the next iteration enqueues.
             std::this_thread::sleep_for(std::chrono::microseconds(50));
         }
-        // Keep queue below saturation so every single request must succeed (none busy).
+        // Maintain at most 3 unfinished requests: once i-2 replies are visible, at most 2
+        // remain unfinished, so the next enqueue must NEVER be rejected as busy.
         assert(app.WaitAndDrainUntil(
-            [&]() { return static_cast<int>(app.default_replies.size()) >= i - 1; }));
+            [&]() { return static_cast<int>(replies.size()) >= i - 1; }));
     }
     assert(app.WaitAndDrainUntil(
-        [&]() { return static_cast<int>(app.default_replies.size()) == kStressCount; }));
+        [&]() { return static_cast<int>(replies.size()) == kStressCount; }));
     WaitWorkerIdle();
     assert(rt.create_calls > creates_before_stress);
     assert(stress_overlap_max.load(std::memory_order_acquire) == 1);
     for (int i = 0; i < kStressCount; ++i) {
-        assert(GetIdRepr(app.default_replies[i]) == std::to_string(1000 + i));
-        assert(GetResultText(app.default_replies[i]) == std::to_string(i * 2));
+        assert(GetIdRepr(replies[i]) == std::to_string(1000 + i));
+        assert(GetResultText(replies[i]) == std::to_string(i * 2));
     }
-    app.default_replies.clear();
+    replies.clear();
 
     // -----------------------------------------------------------------------
-    // 5. Heap insufficient & xTaskCreate failure fallback to sync on main loop,
-    //    and no overtaking when a worker is already running.
+    // 5. S4 Heap boundaries (including 512 B TCB/header overhead) & xTaskCreate
+    //    failure fallback to sync on main loop, preserving FIFO order.
     // -----------------------------------------------------------------------
     std::atomic<int> sync_fallback_on_main{0};
     AddAsyncTool(server, "async.check_thread", PropertyList(),
@@ -828,28 +974,47 @@ int main() {
                      return std::string("worker");
                  });
 
-    // 5a: Fragmented heap (largest_free_block < 8192 stack).
+    constexpr size_t kStack = 8192;
+    constexpr size_t kOverhead = 512;
+    constexpr size_t kReserve = 16 * 1024;
     const int creates_before_fallback = rt.create_calls;
-    heap.largest_free_block.store(4096, std::memory_order_release);
-    heap.free_internal.store(64 * 1024, std::memory_order_release);
-    server.ParseMessage(MakeLegacyCall("301", "async.check_thread"));
-    app.DrainAll();
-    assert(rt.create_calls == creates_before_fallback);
-    assert(!server.HasAsyncToolInFlight());
-    assert(app.default_replies.size() == 1);
-    assert(GetResultText(app.default_replies[0]) == "main");
 
-    // 5b: Insufficient total internal reserve (8192 + 16384 = 24576 required, only 20480 free).
-    heap.largest_free_block.store(16 * 1024, std::memory_order_release);
-    heap.free_internal.store(20 * 1024, std::memory_order_release);
-    server.ParseMessage(MakeLegacyCall("302", "async.check_thread"));
-    app.DrainAll();
-    assert(rt.create_calls == creates_before_fallback);
-    assert(!server.HasAsyncToolInFlight());
-    assert(app.default_replies.size() == 2);
-    assert(GetResultText(app.default_replies[1]) == "main");
+    // 5a: Exact old stack-only boundary (8192) and 1 byte below new boundary (8703) MUST fall back.
+    for (size_t block_size : {kStack, kStack + kOverhead - 1}) {
+        heap.largest_free_block.store(block_size, std::memory_order_release);
+        heap.free_internal.store(64 * 1024, std::memory_order_release);
+        server.ParseMessage(MakeLegacyCall("301", "async.check_thread"));
+        app.DrainAll();
+        assert(rt.create_calls == creates_before_fallback);
+        assert(!server.HasAsyncToolInFlight());
+        assert(replies.size() == 1 && GetResultText(replies[0]) == "main");
+        replies.clear();
+    }
 
-    // 5c: Heap OK, but xTaskCreate fails -> rolls back cleanly and runs synchronously.
+    // 5b: Exact old total-free boundary (24576) and 1 byte below new boundary (25087) MUST fall back.
+    for (size_t free_size : {kStack + kReserve, kStack + kOverhead + kReserve - 1}) {
+        heap.largest_free_block.store(16 * 1024, std::memory_order_release);
+        heap.free_internal.store(free_size, std::memory_order_release);
+        server.ParseMessage(MakeLegacyCall("302", "async.check_thread"));
+        app.DrainAll();
+        assert(rt.create_calls == creates_before_fallback);
+        assert(!server.HasAsyncToolInFlight());
+        assert(replies.size() == 1 && GetResultText(replies[0]) == "main");
+        replies.clear();
+    }
+
+    // 5c: Exact new passing boundary (largest=8704, free=25088) MUST spawn worker!
+    heap.largest_free_block.store(kStack + kOverhead, std::memory_order_release);
+    heap.free_internal.store(kStack + kOverhead + kReserve, std::memory_order_release);
+    server.ParseMessage(MakeLegacyCall("3025", "async.check_thread"));
+    app.DrainAll();
+    assert(app.WaitAndDrainUntil([&]() { return replies.size() == 1; }));
+    WaitWorkerIdle();
+    assert(rt.create_calls == creates_before_fallback + 1);
+    assert(GetResultText(replies[0]) == "worker");
+    replies.clear();
+
+    // 5d: Heap OK, xTaskCreate fails -> rolls back cleanly and runs synchronously.
     heap.largest_free_block.store(64 * 1024, std::memory_order_release);
     heap.free_internal.store(128 * 1024, std::memory_order_release);
     {
@@ -858,22 +1023,21 @@ int main() {
     }
     server.ParseMessage(MakeLegacyCall("303", "async.check_thread"));
     app.DrainAll();
-    assert(rt.create_calls == creates_before_fallback + 1);
+    assert(rt.create_calls == creates_before_fallback + 2);
     assert(!server.HasAsyncToolInFlight());
-    assert(app.default_replies.size() == 3);
-    assert(GetResultText(app.default_replies[2]) == "main");
-    assert(sync_fallback_on_main.load(std::memory_order_acquire) == 3);
-    app.default_replies.clear();
+    assert(replies.size() == 1 && GetResultText(replies[0]) == "main");
+    assert(sync_fallback_on_main.load(std::memory_order_acquire) == 5);
+    replies.clear();
 
     // Subsequent call after xTaskCreate failure spawns worker normally.
     server.ParseMessage(MakeLegacyCall("304", "async.check_thread"));
     app.DrainAll();
-    assert(app.WaitAndDrainUntil([&]() { return app.default_replies.size() == 1; }));
+    assert(app.WaitAndDrainUntil([&]() { return replies.size() == 1; }));
     WaitWorkerIdle();
-    assert(GetResultText(app.default_replies[0]) == "worker");
-    app.default_replies.clear();
+    assert(GetResultText(replies[0]) == "worker");
+    replies.clear();
 
-    // 5d: Low heap while worker is ALREADY running must queue behind #1 (never overtake!).
+    // 5e: Low heap while worker is ALREADY running must queue behind #1 (never overtake!).
     gate.Reset();
     exec_order.clear();
     server.ParseMessage(MakeLegacyCall("311", "async.serial", R"({"seq":10,"block":true})"));
@@ -884,21 +1048,27 @@ int main() {
     heap.free_internal.store(0, std::memory_order_release);
     server.ParseMessage(MakeLegacyCall("312", "async.serial", R"({"seq":20})"));
     app.DrainAll();
-    assert(app.default_replies.empty());  // Must NOT overtake #10 synchronously!
+    assert(replies.empty());
     gate.Release();
-    assert(app.WaitAndDrainUntil([&]() { return app.default_replies.size() == 2; }));
+    assert(app.WaitAndDrainUntil([&]() { return replies.size() == 2; }));
     WaitWorkerIdle();
     assert((exec_order == std::vector<int>{10, 20}));
-    assert(GetIdRepr(app.default_replies[0]) == "311");
-    assert(GetIdRepr(app.default_replies[1]) == "312");
-    app.default_replies.clear();
+    assert(GetIdRepr(replies[0]) == "311");
+    assert(GetIdRepr(replies[1]) == "312");
+    replies.clear();
     heap.largest_free_block.store(64 * 1024, std::memory_order_release);
     heap.free_internal.store(128 * 1024, std::memory_order_release);
 
     // -----------------------------------------------------------------------
-    // 6. Session isolation: changed session discards in-flight result & skips
-    //    queued call without executing it; gen 0 & response_sender exempt;
-    //    RemoveTool during execution stays safe; response_sender only on main thread.
+    // 6. B1 Session isolation:
+    //    (a) Close without reopen (CloseAudioChannel without callback):
+    //        in-flight result discarded, queued request skipped, response_sender exempt.
+    //    (b) Silent WebSocket close (protocol_->opened=false, no callback, gen unchanged):
+    //        main-loop IsAudioChannelOpened() guard discards in-flight result.
+    //    (c) Session reopen (gen 1 -> 2): in-flight discarded, queued skipped.
+    //    (d) Zero double-Schedule window: CloseAudioChannel queued right behind
+    //        completion closure cannot slip between session check and protocol send.
+    //    (e) Generation 0 & response_sender exemptions; RemoveTool safety.
     // -----------------------------------------------------------------------
     std::atomic<int> queued_stale_execs{0};
     AddAsyncTool(server, "async.stale_check", PropertyList(),
@@ -915,74 +1085,135 @@ int main() {
         custom_replies.push_back(p);
     };
 
-    app.audio_channel_opened.store(true, std::memory_order_release);
-    app.audio_session_generation.store(1, std::memory_order_release);
+    // 6a: CloseAudioChannel() without reopening (no OnAudioChannelClosed callback).
+    app.protocol_->emit_close_callback = false;
+    app.OpenTestSession();
     latch.Reset();
-
-    // Req A: in-flight (session 1, default sender) -> result must be discarded.
-    server.ParseMessage(MakeLegacyCall("401", "async.latch", R"({"tag":"stale"})"));
+    server.ParseMessage(MakeLegacyCall("401", "async.latch", R"({"tag":"closed-no-reopen"})"));
     app.DrainAll();
     latch.WaitEntered();
 
-    // Req B: queued (session 1, default sender) -> must be skipped without executing.
     server.ParseMessage(MakeLegacyCall("402", "async.stale_check"));
-    // Req C: queued (custom response_sender) -> exempt from session check!
     server.ParseMessage(MakeLegacyCall("403", "async.echo_or_err", R"({"text":"lan-ok"})"),
                         custom_sender);
     app.DrainAll();
 
-    // User interrupts and starts new session (generation 1 -> 2).
-    app.audio_session_generation.store(2, std::memory_order_release);
+    // Hang up without reopening!
+    app.CloseAudioChannel();
+    assert(!app.IsAudioChannelOpened());
     latch.Release();
 
     assert(app.WaitAndDrainUntil([&]() { return custom_replies.size() == 1; }));
     WaitWorkerIdle();
-    assert(app.default_replies.empty());
+    assert(replies.empty());
     assert(queued_stale_execs.load(std::memory_order_acquire) == 0);
     assert(GetIdRepr(custom_replies[0]) == "403");
     assert(GetResultText(custom_replies[0]) == "lan-ok");
     custom_replies.clear();
 
-    // Generation 0 (MQTT call while audio channel closed) is NOT discarded when session opens.
-    app.audio_channel_opened.store(false, std::memory_order_release);
+    // 6b: Silent WebSocket close (protocol_->opened flipped false without callback or gen bump).
+    app.OpenTestSession();
     latch.Reset();
-    server.ParseMessage(MakeLegacyCall("404", "async.latch", R"({"tag":"gen0"})"));
+    server.ParseMessage(MakeLegacyCall("411", "async.latch", R"({"tag":"silent-close"})"));
+    app.DrainAll();
+    latch.WaitEntered();
+    app.protocol_->opened = false;  // No callback, generation unchanged!
+    latch.Release();
+    WaitWorkerIdle();
+    assert(replies.empty());
+
+    // 6c: Close + reopen (new session generation).
+    app.OpenTestSession();
+    latch.Reset();
+    server.ParseMessage(MakeLegacyCall("421", "async.latch", R"({"tag":"reopen-stale"})"));
+    app.DrainAll();
+    latch.WaitEntered();
+    server.ParseMessage(MakeLegacyCall("422", "async.stale_check"));
+    app.DrainAll();
+    app.OpenTestSession();  // New session opened while #421 in-flight & #422 queued.
+    latch.Release();
+    WaitWorkerIdle();
+    assert(replies.empty());
+    assert(queued_stale_execs.load(std::memory_order_acquire) == 0);
+
+    // 6d: Zero double-Schedule window:
+    //     Order 1: [completion, close] -> completion checks AND sends atomically BEFORE close
+    //     (never schedules a 2nd hop after close where opened==false!).
+    app.OpenTestSession();
+    app.protocol_->assert_open_on_send = true;
+    latch.Reset();
+    server.ParseMessage(MakeLegacyCall("431", "async.latch", R"({"tag":"atomic-send"})"));
+    app.DrainAll();
+    latch.WaitEntered();
+    latch.Release();
+    // Wait until worker has pushed the completion closure, WITHOUT draining it yet.
+    assert(app.WaitUntilPending([&]() { return app.pending.size() == 1; }));
+    // Enqueue CloseAudioChannel right behind completion closure!
+    app.Schedule([&]() { app.CloseAudioChannel(); });
+    assert(app.PendingCount() == 2);
+    // Drain all: with single-hop SendMcpMessageForSession, completion sends while opened==true,
+    // then close runs. With double-Schedule SendMcpMessage, send would run AFTER close -> abort!
+    app.DrainAll();
+    WaitWorkerIdle();
+    assert(replies.size() == 1);
+    assert(GetIdRepr(replies[0]) == "431");
+    assert(GetResultText(replies[0]) == "done:atomic-send");
+    assert(!app.IsAudioChannelOpened());
+    replies.clear();
+
+    //     Order 2: [close, completion] -> close runs first, completion discards!
+    app.OpenTestSession();
+    latch.Reset();
+    server.ParseMessage(MakeLegacyCall("432", "async.latch", R"({"tag":"close-before-send"})"));
+    app.DrainAll();
+    latch.WaitEntered();
+    app.Schedule([&]() { app.CloseAudioChannel(); });
+    latch.Release();
+    assert(app.WaitUntilPending([&]() { return app.pending.size() == 2; }));
+    app.DrainAll();
+    WaitWorkerIdle();
+    assert(replies.empty());
+    app.protocol_->assert_open_on_send = false;
+
+    // 6e: Generation 0 (MQTT call while audio channel closed) is NOT discarded when session opens.
+    app.protocol_->opened = false;
+    latch.Reset();
+    server.ParseMessage(MakeLegacyCall("441", "async.latch", R"({"tag":"gen0"})"));
     app.DrainAll();
     latch.WaitEntered();
 
-    app.audio_channel_opened.store(true, std::memory_order_release);
-    app.audio_session_generation.store(3, std::memory_order_release);
+    app.OpenTestSession();
     latch.Release();
-    assert(app.WaitAndDrainUntil([&]() { return app.default_replies.size() == 1; }));
+    assert(app.WaitAndDrainUntil([&]() { return replies.size() == 1; }));
     WaitWorkerIdle();
-    assert(GetIdRepr(app.default_replies[0]) == "404");
-    assert(GetResultText(app.default_replies[0]) == "done:gen0");
-    app.default_replies.clear();
+    assert(GetIdRepr(replies[0]) == "441");
+    assert(GetResultText(replies[0]) == "done:gen0");
+    replies.clear();
 
     // RemoveTool while tool is actively executing on worker stays memory-safe.
+    app.protocol_->opened = false;
     Latch remove_latch;
     AddAsyncTool(server, "async.removable", PropertyList(),
                  [&remove_latch](const PropertyList&) -> ToolResult {
                      remove_latch.EnterAndWait();
                      return std::string("survived-remove");
                  });
-    server.ParseMessage(MakeLegacyCall("405", "async.removable"));
+    server.ParseMessage(MakeLegacyCall("451", "async.removable"));
     app.DrainAll();
     remove_latch.WaitEntered();
     server.RemoveTool("async.removable");
     remove_latch.Release();
-    assert(app.WaitAndDrainUntil([&]() { return app.default_replies.size() == 1; }));
+    assert(app.WaitAndDrainUntil([&]() { return replies.size() == 1; }));
     WaitWorkerIdle();
-    assert(GetIdRepr(app.default_replies[0]) == "405");
-    assert(GetResultText(app.default_replies[0]) == "survived-remove");
-    app.default_replies.clear();
+    assert(GetIdRepr(replies[0]) == "451");
+    assert(GetResultText(replies[0]) == "survived-remove");
+    replies.clear();
 
-    // Removed tool is no longer callable.
-    server.ParseMessage(MakeLegacyCall("406", "async.removable"));
+    server.ParseMessage(MakeLegacyCall("452", "async.removable"));
     app.DrainAll();
-    assert(app.default_replies.size() == 1);
-    assert(GetErrorCode(app.default_replies[0]) == -32602);
-    app.default_replies.clear();
+    assert(replies.size() == 1);
+    assert(GetErrorCode(replies[0]) == -32602);
+    replies.clear();
 
     // -----------------------------------------------------------------------
     // 7. Real mcp_tools.cc take_photo: sync when SupportsBackgroundCapture()
@@ -996,9 +1227,9 @@ int main() {
     app.DrainAll();
     assert(rt.create_calls == creates_before_sync_photo);
     assert(!camera->last_capture_off_main.load(std::memory_order_acquire));
-    assert(app.default_replies.size() == 1);
-    assert(GetResultText(app.default_replies[0]) == "https://legacy.example/explain|tok|q1");
-    app.default_replies.clear();
+    assert(replies.size() == 1);
+    assert(GetResultText(replies[0]) == "https://legacy.example/explain|tok|q1");
+    replies.clear();
 
     server.RemoveTool("self.camera.take_photo");
     camera->bg_capture = true;
@@ -1008,13 +1239,13 @@ int main() {
         R"("photo-async")", "self.camera.take_photo", R"({"question":"q2"})",
         R"({"me.xiaozhi/vision":{"url":"https://v.example/x","token":"vt"}})"));
     app.DrainAll();
-    assert(app.WaitAndDrainUntil([&]() { return app.default_replies.size() == 1; }));
+    assert(app.WaitAndDrainUntil([&]() { return replies.size() == 1; }));
     WaitWorkerIdle();
     assert(rt.create_calls == creates_before_async_photo + 1);
     assert(camera->last_capture_off_main.load(std::memory_order_acquire));
-    assert(GetIdRepr(app.default_replies[0]) == R"("photo-async")");
-    assert(GetResultText(app.default_replies[0]) == "https://v.example/x|vt|q2");
-    app.default_replies.clear();
+    assert(GetIdRepr(replies[0]) == R"("photo-async")");
+    assert(GetResultText(replies[0]) == "https://v.example/x|vt|q2");
+    replies.clear();
 
     return 0;
 }
@@ -1036,11 +1267,17 @@ class McpAsyncDispatchTests(unittest.TestCase):
         ):
             cjson_flags.append("-I/usr/include/mbedtls3")
             if "MCP_CJSON_LIBS" not in os.environ and Path("/usr/lib/mbedtls3").exists():
-                libs = ["-lcjson", "-L/usr/lib/mbedtls3", "-Wl,-rpath,/usr/lib/mbedtls3", "-lmbedcrypto"]
+                libs = [
+                    "-lcjson",
+                    "-L/usr/lib/mbedtls3",
+                    "-Wl,-rpath,/usr/lib/mbedtls3",
+                    "-lmbedcrypto",
+                ]
 
+        app_cc = (ROOT / "main/application.cc").read_text(encoding="utf-8")
         with tempfile.TemporaryDirectory() as tmp:
             build = Path(tmp)
-            write_mcp_stubs(build)
+            write_mcp_stubs(build, app_cc)
             driver = build / "driver.cc"
             driver.write_text(DRIVER_CC, encoding="utf-8")
             exe = build / "mcp_async_test"
@@ -1061,6 +1298,7 @@ class McpAsyncDispatchTests(unittest.TestCase):
                     "-include",
                     str(build / "platform.h"),
                     str(driver),
+                    str(build / "app_real_methods.cc"),
                     str(ROOT / "main/mcp_server.cc"),
                     str(ROOT / "main/mcp_tools.cc"),
                     *libs,
@@ -1086,7 +1324,13 @@ class McpAsyncDispatchTests(unittest.TestCase):
             self.fail("requires a host C++23 compiler (g++ or c++)")
 
         app_cc = (ROOT / "main/application.cc").read_text(encoding="utf-8")
+        advance_gen_fn = extract_block(app_cc, "void Application::AdvanceAudioSessionGeneration()")
+        close_channel_fn = extract_block(app_cc, "void Application::CloseAudioChannel()")
+        wait_async_fn = extract_block(app_cc, "bool Application::WaitForAsyncToolsIdle(")
+        reboot_fn = extract_block(app_cc, "void Application::Reboot()")
+        upgrade_fn = extract_block(app_cc, "bool Application::UpgradeFirmware(")
         can_sleep_fn = extract_block(app_cc, "bool Application::CanEnterSleepMode()")
+        reset_protocol_fn = extract_block(app_cc, "void Application::ResetProtocol()")
         preconnect_fn = extract_block(app_cc, "void Application::PreconnectAudioChannel()")
         handle_preconnect_fn = extract_block(
             app_cc, "void Application::HandlePreconnectAudioChannel()"
@@ -1101,21 +1345,43 @@ class McpAsyncDispatchTests(unittest.TestCase):
             app_cc, "protocol_->OnAudioChannelOpened([this, codec, &board]()"
         )
         on_opened_body = on_opened_block[on_opened_block.index("{") :]
+        on_closed_block = extract_block(
+            app_cc, "protocol_->OnAudioChannelClosed([this, &board]()"
+        )
+        on_closed_body = on_closed_block[on_closed_block.index("{") :]
 
         code = f"""
 #include <atomic>
 #include <cassert>
 #include <cstdint>
+#include <cstdio>
 #include <deque>
 #include <functional>
 #include <memory>
+#include <string>
+#include <string_view>
 
 #define TAG "AppSliceTest"
 #define ESP_LOGI(...) ((void)0)
 #define ESP_LOGW(...) ((void)0)
+#define ESP_LOGE(...) ((void)0)
+#define pdMS_TO_TICKS(ms) (ms)
 
 std::atomic<int64_t> g_now_us{{1'000'000}};
 int64_t esp_timer_get_time() {{ return g_now_us.load(std::memory_order_acquire); }}
+
+int g_delay_total_ms = 0;
+std::function<void(int)> g_on_delay;
+void vTaskDelay(int ms) {{
+    g_delay_total_ms += ms;
+    g_now_us.fetch_add(static_cast<int64_t>(ms) * 1000, std::memory_order_acq_rel);
+    if (g_on_delay) {{
+        g_on_delay(ms);
+    }}
+}}
+
+int g_restart_calls = 0;
+void esp_restart() {{ ++g_restart_calls; }}
 
 using TaskHandle_t = void*;
 inline int xTaskCreate(void (*)(void*), const char*, unsigned, void*, unsigned, TaskHandle_t*) {{
@@ -1137,18 +1403,37 @@ enum DeviceState {{
     kDeviceStateAudioTesting,
 }};
 
-struct Display {{
-    void UpdateStatusBar(bool) {{}}
-}};
+namespace Lang {{
+namespace Strings {{
+constexpr const char* OTA_UPGRADE = "OTA";
+constexpr const char* UPGRADING = "Upgrading";
+constexpr const char* NEW_VERSION = "New ";
+constexpr const char* ERROR = "Error";
+constexpr const char* UPGRADE_FAILED = "Upgrade failed";
+}}
+namespace Sounds {{
+constexpr std::string_view OGG_UPGRADE = "upg";
+constexpr std::string_view OGG_EXCLAMATION = "err";
+}}
+}}
+
 enum class PowerSaveLevel {{ LOW_POWER, PERFORMANCE }};
+
+struct Display {{
+    std::string last_chat;
+    void UpdateStatusBar(bool) {{}}
+    void SetChatMessage(const char*, const char* msg) {{ last_chat = msg ? msg : ""; }}
+}};
+
 struct Board {{
     Display display;
+    PowerSaveLevel power_level = PowerSaveLevel::LOW_POWER;
     static Board& GetInstance() {{
         static Board b;
         return b;
     }}
     Display* GetDisplay() {{ return &display; }}
-    void SetPowerSaveLevel(PowerSaveLevel) {{}}
+    void SetPowerSaveLevel(PowerSaveLevel lvl) {{ power_level = lvl; }}
 }};
 
 class McpServer {{
@@ -1163,7 +1448,20 @@ public:
 
 struct AudioService {{
     bool idle = true;
+    int start_calls = 0;
+    int stop_calls = 0;
     bool IsIdle() const {{ return idle; }}
+    void Start() {{ ++start_calls; }}
+    void Stop() {{ ++stop_calls; }}
+}};
+
+struct Ota {{
+    static inline int upgrade_calls = 0;
+    static inline bool upgrade_result = true;
+    static bool Upgrade(const std::string&, std::function<void(int, size_t)>) {{
+        ++upgrade_calls;
+        return upgrade_result;
+    }}
 }};
 
 struct Protocol {{
@@ -1190,10 +1488,13 @@ public:
     static constexpr int64_t kPreconnectCooldownUs = 5 * 1000 * 1000;
     static constexpr int64_t kPreconnectFailureBackoffUs = 60 * 1000 * 1000;
     static constexpr int64_t kPreconnectIdleTimeoutUs = 30 * 1000 * 1000;
+    static constexpr int64_t kOtaAsyncToolWaitTimeoutUs = 30 * 1000 * 1000;
+    static constexpr int64_t kRebootAsyncToolWaitTimeoutUs = 3 * 1000 * 1000;
 
     DeviceState state_ = kDeviceStateIdle;
     bool network_connected_ = true;
     bool preconnected_idle_channel_ = false;
+    bool pending_listening_start_ = false;
     int64_t preconnect_opened_us_ = 0;
     std::atomic<bool> preconnect_pending_{{false}};
     std::atomic<bool> preconnect_in_progress_{{false}};
@@ -1203,18 +1504,19 @@ public:
     AudioService audio_service_;
     std::unique_ptr<Protocol> protocol_ = std::make_unique<Protocol>();
     std::deque<std::function<void()>> scheduled_;
+    int alert_calls = 0;
+    std::string last_alert_message;
 
     DeviceState GetDeviceState() const {{ return state_; }}
     bool SetDeviceState(DeviceState s) {{ state_ = s; return true; }}
     uint32_t GetAudioSessionGeneration() const {{
         return audio_session_generation_.load(std::memory_order_acquire);
     }}
-    void TriggerOnAudioChannelOpened() {{
-        struct Codec {{ int output_sample_rate() const {{ return 16000; }} }} codec_obj;
-        Codec* codec = &codec_obj;
-        auto& board = Board::GetInstance();
-        {on_opened_body}
+    void Alert(const char*, const char* msg, const char*, const std::string_view&) {{
+        ++alert_calls;
+        last_alert_message = msg ? msg : "";
     }}
+    void CancelTts() {{}}
     void ActivationTask() {{}}
     void StopNotification() {{}}
     void Schedule(std::function<void()>&& cb) {{ scheduled_.push_back(std::move(cb)); }}
@@ -1225,15 +1527,37 @@ public:
             fn();
         }}
     }}
+    void TriggerOnAudioChannelOpened() {{
+        struct Codec {{ int output_sample_rate() const {{ return 16000; }} }} codec_obj;
+        Codec* codec = &codec_obj;
+        auto& board = Board::GetInstance();
+        {on_opened_body}
+    }}
+    void TriggerOnAudioChannelClosed() {{
+        auto& board = Board::GetInstance();
+        {on_closed_body}
+    }}
 
+    void AdvanceAudioSessionGeneration();
+    void CloseAudioChannel();
+    bool WaitForAsyncToolsIdle(int64_t timeout_us);
+    void Reboot();
+    bool UpgradeFirmware(const std::string& url, const std::string& version = "");
     bool CanEnterSleepMode();
+    void ResetProtocol();
     void PreconnectAudioChannel();
     void HandlePreconnectAudioChannel();
     void HandleNetworkConnectedEvent();
     void HandleNetworkDisconnectedEvent();
 }};
 
+{advance_gen_fn}
+{close_channel_fn}
+{wait_async_fn}
+{reboot_fn}
+{upgrade_fn}
 {can_sleep_fn}
+{reset_protocol_fn}
 {preconnect_fn}
 {handle_preconnect_fn}
 {handle_net_conn_fn}
@@ -1251,15 +1575,26 @@ int main() {{
     mcp.in_flight.store(false, std::memory_order_release);
     assert(app.CanEnterSleepMode());
 
-    // 1b. OnAudioChannelOpened increments audio_session_generation_ and skips 0 on wrap.
+    // 1b. OnAudioChannelOpened, OnAudioChannelClosed, CloseAudioChannel, and ResetProtocol
+    //     all advance audio_session_generation_ and skip 0 on wrap.
     assert(app.GetAudioSessionGeneration() == 0);
     app.TriggerOnAudioChannelOpened();
     assert(app.GetAudioSessionGeneration() == 1);
-    app.TriggerOnAudioChannelOpened();
+    app.TriggerOnAudioChannelClosed();
     assert(app.GetAudioSessionGeneration() == 2);
+    app.Drain();
     app.audio_session_generation_.store(UINT32_MAX, std::memory_order_release);
     app.TriggerOnAudioChannelOpened();
     assert(app.GetAudioSessionGeneration() == 1);
+
+    // ResetProtocol invalidates generation even when channel was already silently closed.
+    app.protocol_->opened = false;
+    const uint32_t gen_before_reset = app.GetAudioSessionGeneration();
+    app.ResetProtocol();
+    app.Drain();
+    assert(app.protocol_ == nullptr);
+    assert(app.GetAudioSessionGeneration() != gen_before_reset);
+    app.protocol_ = std::make_unique<Protocol>();
 
     // 2. Preconnect failure backoff: 60s after failure, 5s after success, reset on reconnect.
     app.protocol_->open_succeeds = false;
@@ -1267,7 +1602,6 @@ int main() {{
     app.Drain();
     assert(app.protocol_->open_calls == 1);
 
-    // Blocked at +5s and +59s after failure.
     g_now_us.fetch_add(5'000'000, std::memory_order_acq_rel);
     app.PreconnectAudioChannel();
     assert(app.scheduled_.empty());
@@ -1275,15 +1609,12 @@ int main() {{
     app.PreconnectAudioChannel();
     assert(app.scheduled_.empty());
 
-    // Allowed at +60s; success restores 5s cooldown.
     g_now_us.fetch_add(1'000'000, std::memory_order_acq_rel);
     app.protocol_->open_succeeds = true;
     app.PreconnectAudioChannel();
     app.Drain();
-    assert(app.protocol_->open_calls == 2);
-    assert(app.protocol_->opened);
+    assert(app.protocol_->open_calls == 2 && app.protocol_->opened);
 
-    // Close and retry at +4s (blocked) then +5s (allowed).
     app.protocol_->opened = false;
     g_now_us.fetch_add(4'000'000, std::memory_order_acq_rel);
     app.PreconnectAudioChannel();
@@ -1293,7 +1624,6 @@ int main() {{
     app.Drain();
     assert(app.protocol_->open_calls == 3);
 
-    // Trigger another failure (60s backoff), then verify HandleNetworkConnectedEvent() clears it.
     app.protocol_->opened = false;
     g_now_us.fetch_add(5'000'000, std::memory_order_acq_rel);
     app.protocol_->open_succeeds = false;
@@ -1310,8 +1640,98 @@ int main() {{
     app.protocol_->open_succeeds = true;
     app.PreconnectAudioChannel();
     app.Drain();
-    assert(app.protocol_->open_calls == 5);
-    assert(app.protocol_->opened);
+    assert(app.protocol_->open_calls == 5 && app.protocol_->opened);
+
+    // 3. S1: OTA UpgradeFirmware() — zero wait when idle, wait succeeds, timeout aborts safely.
+    // 3a. No in-flight async tool -> zero wait in WaitForAsyncToolsIdle().
+    mcp.in_flight.store(false, std::memory_order_release);
+    g_delay_total_ms = 0;
+    assert(app.WaitForAsyncToolsIdle(Application::kOtaAsyncToolWaitTimeoutUs));
+    assert(g_delay_total_ms == 0);
+
+    // 3b. In-flight async tool finishes within 30s -> waits 250ms, then upgrades & reboots.
+    app.protocol_ = std::make_unique<Protocol>();
+    app.protocol_->opened = true;
+    app.state_ = kDeviceStateListening;
+    Ota::upgrade_calls = 0;
+    Ota::upgrade_result = true;
+    g_restart_calls = 0;
+    g_delay_total_ms = 0;
+    app.audio_service_.stop_calls = 0;
+    mcp.in_flight.store(true, std::memory_order_release);
+    int poll_ms = 0;
+    g_on_delay = [&](int ms) {{
+        if (mcp.in_flight.load(std::memory_order_acquire)) {{
+            poll_ms += ms;
+            if (poll_ms >= 250) {{
+                mcp.in_flight.store(false, std::memory_order_release);
+            }}
+        }}
+    }};
+    assert(app.UpgradeFirmware("https://ota.example/fw.bin", "1.0.0"));
+    g_on_delay = nullptr;
+    assert(poll_ms == 250);
+    assert(Ota::upgrade_calls == 1);
+    assert(g_restart_calls == 1);
+
+    // 3c. In-flight async tool exceeds 30s -> aborts upgrade, returns false, audio NOT stopped,
+    //     Ota::Upgrade NOT called, device returns to Idle + LOW_POWER with failure alert.
+    app.protocol_ = std::make_unique<Protocol>();
+    app.protocol_->opened = true;
+    app.state_ = kDeviceStateListening;
+    Board::GetInstance().power_level = PowerSaveLevel::PERFORMANCE;
+    Ota::upgrade_calls = 0;
+    g_restart_calls = 0;
+    app.audio_service_.stop_calls = 0;
+    app.alert_calls = 0;
+    g_delay_total_ms = 0;
+    mcp.in_flight.store(true, std::memory_order_release);
+    assert(!app.UpgradeFirmware("https://ota.example/fw.bin", "1.0.0"));
+    assert(Ota::upgrade_calls == 0);
+    assert(app.audio_service_.stop_calls == 0);
+    assert(g_restart_calls == 0);
+    assert(app.GetDeviceState() == kDeviceStateIdle);
+    assert(Board::GetInstance().power_level == PowerSaveLevel::LOW_POWER);
+    assert(app.alert_calls == 1 && app.last_alert_message == Lang::Strings::UPGRADE_FAILED);
+    // 30,000ms wait timeout + 3,000ms failure alert display delay.
+    assert(g_delay_total_ms == 33000);
+
+    // 4. S1: Reboot() — zero extra wait when idle, waits up to 3s cap and still restarts on timeout.
+    // 4a. Idle -> only existing 1000ms delay.
+    mcp.in_flight.store(false, std::memory_order_release);
+    g_delay_total_ms = 0;
+    g_restart_calls = 0;
+    app.Reboot();
+    assert(g_restart_calls == 1);
+    assert(g_delay_total_ms == 1000);
+
+    // 4b. Finishes at 200ms -> waits 200ms + 1000ms, restarts.
+    mcp.in_flight.store(true, std::memory_order_release);
+    g_delay_total_ms = 0;
+    g_restart_calls = 0;
+    int reboot_poll_ms = 0;
+    g_on_delay = [&](int ms) {{
+        if (mcp.in_flight.load(std::memory_order_acquire)) {{
+            reboot_poll_ms += ms;
+            if (reboot_poll_ms >= 200) {{
+                mcp.in_flight.store(false, std::memory_order_release);
+            }}
+        }}
+    }};
+    app.Reboot();
+    g_on_delay = nullptr;
+    assert(g_restart_calls == 1);
+    assert(reboot_poll_ms == 200);
+    assert(g_delay_total_ms == 1200);
+
+    // 4c. Stuck > 3s -> caps wait at 3000ms (+ 1000ms existing) and still calls esp_restart().
+    mcp.in_flight.store(true, std::memory_order_release);
+    g_delay_total_ms = 0;
+    g_restart_calls = 0;
+    app.Reboot();
+    assert(g_restart_calls == 1);
+    assert(g_delay_total_ms == 4000);
+
     return 0;
 }}
 """

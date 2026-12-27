@@ -127,6 +127,9 @@ public:
         return audio_session_generation_.load(std::memory_order_acquire);
     }
     void SendMcpMessage(std::string payload);
+    // Must be called on the main task: validates session (if expected_generation != 0)
+    // and sends immediately without re-scheduling.
+    bool SendMcpMessageForSession(const std::string& payload, uint32_t expected_generation);
     void RegisterMcpBroadcastCallback(std::function<void(const std::string&)> callback);
     void SetAecMode(AecMode mode);
     AecMode GetAecMode() const { return aec_mode_; }
@@ -178,6 +181,8 @@ private:
     static constexpr int64_t kPreconnectCooldownUs = 5 * 1000 * 1000;
     static constexpr int64_t kPreconnectFailureBackoffUs = 60 * 1000 * 1000;
     static constexpr int64_t kPreconnectIdleTimeoutUs = 30 * 1000 * 1000;
+    static constexpr int64_t kOtaAsyncToolWaitTimeoutUs = 30 * 1000 * 1000;
+    static constexpr int64_t kRebootAsyncToolWaitTimeoutUs = 3 * 1000 * 1000;
 
     bool has_server_time_ = false;
     bool network_connected_ = false;
@@ -251,6 +256,9 @@ private:
     void ActivationTask();
 
     // Helper methods
+    void AdvanceAudioSessionGeneration();
+    void CloseAudioChannel();
+    bool WaitForAsyncToolsIdle(int64_t timeout_us);
     void CheckAssetsVersion();
     void CheckNewVersion();
     void InitializeProtocol();

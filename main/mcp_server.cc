@@ -98,19 +98,23 @@ constexpr size_t kAsyncWorkerStackSize = 8192;
 constexpr UBaseType_t kAsyncWorkerPriority = 1;
 constexpr size_t kAsyncQueueCapacity = 2;
 constexpr size_t kMaxAsyncInFlight = 1 + kAsyncQueueCapacity;  // 1 executing + 2 waiting
-// Leave at least 16 KB of free internal SRAM after allocating the worker stack (which must
-// stay in internal RAM because tool callbacks read NVS when flash cache may be disabled),
-// preserving headroom for Wi-Fi/LwIP RX buffers, TLS/HTTP, audio queues, and JSON-RPC replies
-// on tight no-PSRAM boards (~10-20 KB free SRAM at runtime).
+// Account for FreeRTOS TCB (~352 B) plus multi_heap block headers/alignment when
+// checking whether internal SRAM can host the on-demand worker task.
+constexpr size_t kAsyncWorkerTaskOverheadBytes = 512;
+// Leave at least 16 KB of free internal SRAM after allocating the worker stack and TCB
+// (which must stay in internal RAM because tool callbacks read NVS when flash cache may
+// be disabled), preserving headroom for Wi-Fi/LwIP RX buffers, TLS/HTTP, audio queues,
+// and JSON-RPC replies on tight no-PSRAM boards (~10-20 KB free SRAM at runtime).
 constexpr size_t kAsyncWorkerHeapReserveBytes = 16 * 1024;
 constexpr const char* kAsyncBusyMessage = "Tool is busy, please try again later";
 
 bool HasHeapForAsyncWorker() {
     constexpr uint32_t kCaps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+    constexpr size_t kRequiredStackBlock = kAsyncWorkerStackSize + kAsyncWorkerTaskOverheadBytes;
+    constexpr size_t kRequiredTotalFree = kRequiredStackBlock + kAsyncWorkerHeapReserveBytes;
     const size_t largest_block = heap_caps_get_largest_free_block(kCaps);
     const size_t free_internal = heap_caps_get_free_size(kCaps);
-    return largest_block >= kAsyncWorkerStackSize &&
-           free_internal >= kAsyncWorkerStackSize + kAsyncWorkerHeapReserveBytes;
+    return largest_block >= kRequiredStackBlock && free_internal >= kRequiredTotalFree;
 }
 
 std::string JsonString(const char* value) {
@@ -429,24 +433,45 @@ void McpServer::AsyncWorkerLoop() {
                 request.tool->name().c_str(),
                 static_cast<unsigned long>(request.session_generation),
                 static_cast<unsigned long>(Application::GetInstance().GetAudioSessionGeneration()));
+            {
+                std::lock_guard<std::mutex> lock(async_mutex_);
+                async_executing_ = false;
+            }
             continue;
         }
 
         auto result = request.tool->Call(request.arguments, request.context);
+        // Release the executing slot before publishing the reply to the main loop so a caller
+        // reacting immediately to the response never hits a false busy rejection.
+        {
+            std::lock_guard<std::mutex> lock(async_mutex_);
+            async_executing_ = false;
+        }
         Application::GetInstance().Schedule([this, context = std::move(request.context),
                                              response_sender = std::move(request.response_sender),
                                              session_generation = request.session_generation,
                                              result = std::move(result)]() mutable {
-            if (!response_sender && session_generation != 0 &&
-                Application::GetInstance().GetAudioSessionGeneration() != session_generation) {
-                ESP_LOGW(TAG, "Discarding stale async MCP tool result (session %lu != %lu)",
-                         static_cast<unsigned long>(session_generation),
-                         static_cast<unsigned long>(
-                             Application::GetInstance().GetAudioSessionGeneration()));
+            if (response_sender) {
+                ReplyToolCallResult(context, std::move(result), response_sender);
+                return;
+            }
+            auto& app = Application::GetInstance();
+            if (session_generation != 0 &&
+                (!app.IsAudioChannelOpened() ||
+                 app.GetAudioSessionGeneration() != session_generation)) {
+                ESP_LOGW(
+                    TAG,
+                    "Discarding stale async MCP tool result (open=%d, session=%lu, expected=%lu)",
+                    app.IsAudioChannelOpened(),
+                    static_cast<unsigned long>(app.GetAudioSessionGeneration()),
+                    static_cast<unsigned long>(session_generation));
                 result = std::expected<std::string, std::string>{};
                 return;
             }
-            ReplyToolCallResult(context, std::move(result), response_sender);
+            ReplyToolCallResult(context, std::move(result),
+                                [&app, session_generation](const std::string& payload) {
+                                    app.SendMcpMessageForSession(payload, session_generation);
+                                });
         });
     }
 }
@@ -502,7 +527,16 @@ void McpServer::DispatchAsyncToolCall(AsyncToolRequest request) {
     }
 
     if (busy) {
-        ReplyToolError(request.context, kAsyncBusyMessage, request.response_sender);
+        if (request.response_sender) {
+            ReplyToolError(request.context, kAsyncBusyMessage, request.response_sender);
+        } else {
+            auto& app = Application::GetInstance();
+            const uint32_t session_generation = request.session_generation;
+            ReplyToolError(request.context, kAsyncBusyMessage,
+                           [&app, session_generation](const std::string& payload) {
+                               app.SendMcpMessageForSession(payload, session_generation);
+                           });
+        }
         return;
     }
     if (fallback_sync) {

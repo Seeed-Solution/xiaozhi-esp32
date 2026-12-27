@@ -346,7 +346,7 @@ void Application::Run() {
                 (esp_timer_get_time() - preconnect_opened_us_) >= kPreconnectIdleTimeoutUs) {
                 ESP_LOGI(TAG, "Closing unused preconnected audio channel after idle timeout");
                 preconnected_idle_channel_ = false;
-                protocol_->CloseAudioChannel();
+                CloseAudioChannel();
             }
             auto display = Board::GetInstance().GetDisplay();
             display->UpdateStatusBar();
@@ -405,7 +405,7 @@ void Application::HandleNetworkDisconnectedEvent() {
     if (protocol_ && (state == kDeviceStateConnecting || state == kDeviceStateListening ||
                       state == kDeviceStateSpeaking || protocol_->IsAudioChannelOpened())) {
         ESP_LOGI(TAG, "Closing audio channel due to network disconnection");
-        protocol_->CloseAudioChannel();
+        CloseAudioChannel();
     }
 
     // Update the status bar immediately to show the network state
@@ -678,13 +678,7 @@ void Application::InitializeProtocol() {
     });
 
     protocol_->OnAudioChannelOpened([this, codec, &board]() {
-        uint32_t next_generation =
-            audio_session_generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
-        if (next_generation == 0) {
-            // 0 is reserved for calls dispatched while no audio channel is open.
-            audio_session_generation_.compare_exchange_strong(next_generation, 1,
-                                                              std::memory_order_acq_rel);
-        }
+        AdvanceAudioSessionGeneration();
         if (!preconnect_in_progress_.load(std::memory_order_acquire)) {
             board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
         }
@@ -697,6 +691,7 @@ void Application::InitializeProtocol() {
     });
 
     protocol_->OnAudioChannelClosed([this, &board]() {
+        AdvanceAudioSessionGeneration();
         CancelTts();
         board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
         Schedule([this]() {
@@ -1038,7 +1033,7 @@ void Application::HandleToggleChatEvent() {
     } else if (state == kDeviceStateSpeaking) {
         AbortSpeaking(kAbortReasonNone);
     } else if (state == kDeviceStateListening) {
-        protocol_->CloseAudioChannel();
+        CloseAudioChannel();
     }
 }
 
@@ -1720,6 +1715,45 @@ ListeningMode Application::GetDefaultListeningMode() const {
     return aec_mode_ == kAecOff ? kListeningModeAutoStop : kListeningModeRealtime;
 }
 
+void Application::AdvanceAudioSessionGeneration() {
+    uint32_t current = audio_session_generation_.load(std::memory_order_relaxed);
+    uint32_t next = 0;
+    do {
+        next = current + 1;
+        if (next == 0) {
+            // 0 is reserved for calls dispatched while no audio channel is open.
+            next = 1;
+        }
+    } while (!audio_session_generation_.compare_exchange_weak(
+        current, next, std::memory_order_acq_rel, std::memory_order_relaxed));
+}
+
+void Application::CloseAudioChannel() {
+    AdvanceAudioSessionGeneration();
+    if (protocol_) {
+        protocol_->CloseAudioChannel();
+    }
+}
+
+bool Application::WaitForAsyncToolsIdle(int64_t timeout_us) {
+    auto& mcp_server = McpServer::GetInstance();
+    if (!mcp_server.HasAsyncToolInFlight()) {
+        return true;
+    }
+    const int64_t deadline_us = esp_timer_get_time() + timeout_us;
+    ESP_LOGI(TAG, "Waiting up to %ld ms for in-flight async MCP tools to finish",
+             static_cast<long>(timeout_us / 1000));
+    while (mcp_server.HasAsyncToolInFlight()) {
+        if (esp_timer_get_time() >= deadline_us) {
+            ESP_LOGW(TAG, "Timed out waiting for in-flight async MCP tools after %ld ms",
+                     static_cast<long>(timeout_us / 1000));
+            return false;
+        }
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    return true;
+}
+
 void Application::Reboot() {
     ESP_LOGI(TAG, "Rebooting...");
     if (GetDeviceState() == kDeviceStateNotifying) {
@@ -1727,10 +1761,14 @@ void Application::Reboot() {
     }
     // Disconnect the audio channel
     if (protocol_ && protocol_->IsAudioChannelOpened()) {
-        protocol_->CloseAudioChannel();
+        CloseAudioChannel();
+    } else {
+        AdvanceAudioSessionGeneration();
     }
     protocol_.reset();
     audio_service_.Stop();
+
+    WaitForAsyncToolsIdle(kRebootAsyncToolWaitTimeoutUs);
 
     vTaskDelay(pdMS_TO_TICKS(1000));
     esp_restart();
@@ -1750,8 +1788,25 @@ bool Application::UpgradeFirmware(const std::string& url, const std::string& ver
     // Close audio channel if it's open
     if (protocol_ && protocol_->IsAudioChannelOpened()) {
         ESP_LOGI(TAG, "Closing audio channel before firmware upgrade");
-        protocol_->CloseAudioChannel();
+        CloseAudioChannel();
+    } else {
+        AdvanceAudioSessionGeneration();
     }
+
+    if (!WaitForAsyncToolsIdle(kOtaAsyncToolWaitTimeoutUs)) {
+        ESP_LOGE(TAG, "Aborting firmware upgrade: async MCP tool still in flight");
+        board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+        const auto state = GetDeviceState();
+        if (state == kDeviceStateConnecting || state == kDeviceStateListening ||
+            state == kDeviceStateSpeaking) {
+            SetDeviceState(kDeviceStateIdle);
+        }
+        Alert(Lang::Strings::ERROR, Lang::Strings::UPGRADE_FAILED, "cancel",
+              Lang::Sounds::OGG_EXCLAMATION);
+        vTaskDelay(pdMS_TO_TICKS(3000));
+        return false;
+    }
+
     ESP_LOGI(TAG, "Starting firmware upgrade from URL: %s", upgrade_url.c_str());
 
     Alert(Lang::Strings::OTA_UPGRADE, Lang::Strings::UPGRADING, "download",
@@ -1822,7 +1877,7 @@ void Application::WakeWordInvoke(const std::string& wake_word) {
     } else if (state == kDeviceStateListening) {
         Schedule([this]() {
             if (protocol_) {
-                protocol_->CloseAudioChannel();
+                CloseAudioChannel();
             }
         });
     }
@@ -1853,16 +1908,27 @@ void Application::RegisterMcpBroadcastCallback(std::function<void(const std::str
     mcp_broadcast_callback_ = std::move(callback);
 }
 
+bool Application::SendMcpMessageForSession(const std::string& payload,
+                                           uint32_t expected_generation) {
+    if (expected_generation != 0 &&
+        (!IsAudioChannelOpened() || GetAudioSessionGeneration() != expected_generation)) {
+        ESP_LOGW(TAG, "Discarding stale async MCP message (open=%d, session=%lu, expected=%lu)",
+                 IsAudioChannelOpened(), static_cast<unsigned long>(GetAudioSessionGeneration()),
+                 static_cast<unsigned long>(expected_generation));
+        return false;
+    }
+    if (protocol_) {
+        protocol_->SendMcpMessage(payload);
+    }
+    if (mcp_broadcast_callback_) {
+        mcp_broadcast_callback_(payload);
+    }
+    return true;
+}
+
 void Application::SendMcpMessage(std::string payload) {
     // Always schedule to run in main task for thread safety
-    Schedule([this, payload = std::move(payload)]() {
-        if (protocol_) {
-            protocol_->SendMcpMessage(payload);
-        }
-        if (mcp_broadcast_callback_) {
-            mcp_broadcast_callback_(payload);
-        }
-    });
+    Schedule([this, payload = std::move(payload)]() { SendMcpMessageForSession(payload, 0); });
 }
 
 void Application::SetAecMode(AecMode mode) {
@@ -1887,7 +1953,7 @@ void Application::SetAecMode(AecMode mode) {
 
         // If the AEC mode is changed, close the audio channel
         if (protocol_ && protocol_->IsAudioChannelOpened()) {
-            protocol_->CloseAudioChannel();
+            CloseAudioChannel();
         }
     });
 }
@@ -1901,7 +1967,9 @@ void Application::ResetProtocol() {
         }
         // Close audio channel if opened
         if (protocol_ && protocol_->IsAudioChannelOpened()) {
-            protocol_->CloseAudioChannel();
+            CloseAudioChannel();
+        } else {
+            AdvanceAudioSessionGeneration();
         }
         protocol_.reset();
         CancelTts();
