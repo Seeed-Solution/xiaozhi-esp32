@@ -1971,6 +1971,22 @@ void Application::SetAecMode(AecMode mode) {
 
 void Application::PlaySound(const std::string_view& sound) { audio_service_.PlaySound(sound); }
 
+void Application::CloseAudioChannelIfOpened() {
+    Schedule([this]() {
+        if (protocol_ && protocol_->IsAudioChannelOpened()) {
+            ESP_LOGI(TAG, "Closing open audio channel to apply updated session settings");
+            preconnected_idle_channel_ = false;
+            CloseAudioChannel();
+            CancelTts();
+            pending_listening_start_ = false;
+            const auto state = GetDeviceState();
+            if (state == kDeviceStateSpeaking || state == kDeviceStateListening) {
+                SetDeviceState(kDeviceStateIdle);
+            }
+        }
+    });
+}
+
 void Application::ResetProtocol() {
     Schedule([this]() {
         if (GetDeviceState() == kDeviceStateNotifying) {

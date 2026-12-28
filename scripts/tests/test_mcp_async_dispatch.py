@@ -1448,6 +1448,7 @@ struct Board {{
     }}
     Display* GetDisplay() {{ return &display; }}
     void SetPowerSaveLevel(PowerSaveLevel lvl) {{ power_level = lvl; }}
+    void DismissUiSelector() {{}}
 }};
 
 class McpServer {{

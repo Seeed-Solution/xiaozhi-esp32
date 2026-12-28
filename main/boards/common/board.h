@@ -92,6 +92,9 @@ public:
     // (self.ui.show_options / self.ui.dismiss_options + ui_select event).
     virtual bool HasUiSelector() const { return false; }
     virtual void DismissUiSelector() {}
+    // Optional language code sent at the top level of the hello handshake
+    // (e.g. "zh", "en", "auto"). Returning "" omits the field from JSON.
+    virtual std::string GetLanguageCode() const { return ""; }
     virtual std::string GetSystemInfoJson();
     static const char* ResetReasonName(esp_reset_reason_t reason);
     virtual void SetPowerSaveLevel(PowerSaveLevel level) = 0;

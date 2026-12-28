@@ -122,12 +122,12 @@ WatcherSettingsUi::WatcherSettingsUi(LcdDisplay* display, CloseCallback close_cb
     Settings model_settings("model", false);
     pending_interval_ = model_settings.GetInt("interval", 5);
 
-    // Language is automatically determined by compile-time configuration
-#if defined(CONFIG_LANGUAGE_ZH_CN) || defined(CONFIG_LANGUAGE_ZH_TW)
-    language_ = WatcherUiLanguage::Zh;
-#else
-    language_ = WatcherUiLanguage::En;
-#endif
+    // Load persisted language preference from NVS ("system"/"language"),
+    // falling back to compile-time firmware language on missing/invalid values.
+    Settings system_settings("system", false);
+    language_mode_ = ParseLanguageCode(system_settings.GetString("language", ""));
+    committed_language_mode_ = language_mode_;
+    language_ = ResolveUiLanguage(language_mode_);
 
     esp_timer_create_args_t timer_args = {
         .callback = NvsCommitTimerCallback,
@@ -142,11 +142,92 @@ WatcherSettingsUi::WatcherSettingsUi(LcdDisplay* display, CloseCallback close_cb
 WatcherSettingsUi::~WatcherSettingsUi() {
     if (nvs_timer_ != nullptr) {
         esp_timer_stop(nvs_timer_);
-        CommitPendingSettings();
         esp_timer_delete(nvs_timer_);
         nvs_timer_ = nullptr;
     }
+    for (int i = 0; i < 50 && commit_task_running_.load(); ++i) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    CommitPendingSettings();
     Close(false);
+}
+
+WatcherLanguageMode WatcherSettingsUi::DefaultLanguageMode() {
+#if defined(CONFIG_LANGUAGE_ZH_CN) || defined(CONFIG_LANGUAGE_ZH_TW)
+    return WatcherLanguageMode::Zh;
+#else
+    return WatcherLanguageMode::En;
+#endif
+}
+
+WatcherLanguageMode WatcherSettingsUi::ParseLanguageCode(const std::string& code) {
+    if (code == "zh") {
+        return WatcherLanguageMode::Zh;
+    }
+    if (code == "en") {
+        return WatcherLanguageMode::En;
+    }
+    if (code == "auto") {
+        return WatcherLanguageMode::Auto;
+    }
+    return DefaultLanguageMode();
+}
+
+const char* WatcherSettingsUi::LanguageModeToCode(WatcherLanguageMode mode) {
+    switch (mode) {
+        case WatcherLanguageMode::Zh:
+            return "zh";
+        case WatcherLanguageMode::En:
+            return "en";
+        case WatcherLanguageMode::Auto:
+            return "auto";
+    }
+    return DefaultLanguageMode() == WatcherLanguageMode::Zh ? "zh" : "en";
+}
+
+WatcherUiLanguage WatcherSettingsUi::ResolveUiLanguage(WatcherLanguageMode mode) {
+    if (mode == WatcherLanguageMode::Zh) {
+        return WatcherUiLanguage::Zh;
+    }
+    if (mode == WatcherLanguageMode::En) {
+        return WatcherUiLanguage::En;
+    }
+    return DefaultLanguageMode() == WatcherLanguageMode::Zh ? WatcherUiLanguage::Zh
+                                                            : WatcherUiLanguage::En;
+}
+
+WatcherUiLanguage WatcherSettingsUi::GetLanguage() const {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    return language_;
+}
+
+WatcherLanguageMode WatcherSettingsUi::GetLanguageMode() const {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    return language_mode_;
+}
+
+std::string WatcherSettingsUi::GetLanguageCode() const {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    return LanguageModeToCode(language_mode_);
+}
+
+const char* WatcherSettingsUi::GetLanguageValueText() const {
+    WatcherLanguageMode mode;
+    WatcherUiLanguage ui_lang;
+    {
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        mode = language_mode_;
+        ui_lang = language_;
+    }
+    switch (mode) {
+        case WatcherLanguageMode::Zh:
+            return "中文";
+        case WatcherLanguageMode::En:
+            return "English";
+        case WatcherLanguageMode::Auto:
+            return ui_lang == WatcherUiLanguage::Zh ? "自动" : "Auto";
+    }
+    return "English";
 }
 
 bool WatcherSettingsUi::IsOpen() const {
@@ -200,11 +281,18 @@ void WatcherSettingsUi::RefreshLocalizedText() {
         lv_label_set_text(theme_val_label_, is_dark ? Tr("暗黑模式", "Dark") : Tr("明亮模式", "Light"));
     }
 
+    if (lang_title_label_ != nullptr) {
+        lv_label_set_text(lang_title_label_, Tr("语言", "Language"));
+    }
+    if (lang_val_label_ != nullptr) {
+        lv_label_set_text(lang_val_label_, GetLanguageValueText());
+    }
+
     if (close_lbl_ != nullptr) {
         lv_label_set_text(close_lbl_, Tr("关闭", "Close"));
     }
 
-    // NOTE: the 20px/16px subset (watcher_font.c) carries 95 CJK glyphs and
+    // NOTE: the 20px/16px subset (watcher_font.c) carries 99 CJK glyphs and
     // falls back to a Latin-only Noto face. Every zh string below is written
     // from that 95-glyph set; adding a character outside it renders as tofu.
     const char* zh_modes[4] = { "不感知", "人形感知", "智能问候", "哨兵模式" };
@@ -387,6 +475,9 @@ void WatcherSettingsUi::ClearWidgetPointers() {
     theme_btn_ = nullptr;
     theme_title_label_ = nullptr;
     theme_val_label_ = nullptr;
+    lang_btn_ = nullptr;
+    lang_title_label_ = nullptr;
+    lang_val_label_ = nullptr;
     for (int i = 0; i < 4; i++) {
         mode_btns_[i] = nullptr;
         mode_labels_[i] = nullptr;
@@ -444,28 +535,30 @@ void WatcherSettingsUi::ApplyCardPressFeedback(lv_obj_t* obj, const WatcherUiPal
 }
 
 lv_obj_t* WatcherSettingsUi::CreateIconCapsule(lv_obj_t* parent, const char* symbol,
-                                               const WatcherUiPalette& pal) {
+                                               const WatcherUiPalette& pal, int size) {
     // The capsule is the label's own background: a padded, rounded label needs
     // no wrapper object, so an icon costs one widget instead of two.
     lv_obj_t* icon = lv_label_create(parent);
     lv_label_set_text(icon, symbol);
-    lv_obj_set_size(icon, kCapsule, kCapsule);
+    lv_obj_set_size(icon, size, size);
     lv_obj_set_style_text_font(icon, &font_material_symbols_30_4, 0);
     lv_obj_set_style_text_color(icon, pal.text_pri, 0);
     lv_obj_set_style_text_align(icon, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_bg_color(icon, pal.icon_bg, 0);
     lv_obj_set_style_bg_opa(icon, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(icon, 14, 0);
-    lv_obj_set_style_pad_hor(icon, 7, 0);
-    lv_obj_set_style_pad_ver(icon, 8, 0);   // 46 - 16 = 30 = icon line height
+    lv_obj_set_style_radius(icon, size < kCapsule ? 12 : 14, 0);
+    int pad_ver = (size > 30) ? (size - 30) / 2 : 0;
+    int pad_hor = (size > 30) ? (size - 30) / 2 : 0;
+    lv_obj_set_style_pad_hor(icon, pad_hor, 0);
+    lv_obj_set_style_pad_ver(icon, pad_ver, 0);
     lv_obj_remove_flag(icon, LV_OBJ_FLAG_CLICKABLE);
     return icon;
 }
 
 lv_obj_t* WatcherSettingsUi::CreateValueRow(lv_obj_t* parent, const char* symbol,
-                                            const WatcherUiPalette& pal) {
+                                            const WatcherUiPalette& pal, int row_height) {
     lv_obj_t* row = lv_obj_create(parent);
-    lv_obj_set_size(row, LV_PCT(100), kRowH);
+    lv_obj_set_size(row, LV_PCT(100), row_height);
     lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(row, 0, 0);
     lv_obj_set_style_pad_all(row, 0, 0);
@@ -473,7 +566,7 @@ lv_obj_t* WatcherSettingsUi::CreateValueRow(lv_obj_t* parent, const char* symbol
     ConfigureListChild(row);
     lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    CreateIconCapsule(row, symbol, pal);
+    CreateIconCapsule(row, symbol, pal, row_height);
     return row;
 }
 
@@ -527,9 +620,10 @@ lv_obj_t* WatcherSettingsUi::CreateSlider(lv_obj_t* parent, const WatcherUiPalet
     return slider;
 }
 
-lv_obj_t* WatcherSettingsUi::CreateCloseButton(lv_obj_t* parent, const WatcherUiPalette& pal) {
+lv_obj_t* WatcherSettingsUi::CreateCloseButton(lv_obj_t* parent, const WatcherUiPalette& pal,
+                                               int height) {
     close_btn_ = lv_button_create(parent);
-    lv_obj_set_size(close_btn_, 152, 42);
+    lv_obj_set_size(close_btn_, 152, height);
     lv_obj_set_style_bg_color(close_btn_, pal.btn_close_bg, 0);
     lv_obj_set_style_radius(close_btn_, LV_RADIUS_CIRCLE, 0);
     lv_obj_set_style_border_width(close_btn_, 1, 0);
@@ -658,66 +752,118 @@ void WatcherSettingsUi::ScheduleNvsCommit() {
     }
 }
 
+void WatcherSettingsUi::DispatchAsyncNvsCommit() {
+    {
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        if (!dirty_brightness_ && !dirty_threshold_ && !dirty_interval_ && !dirty_vision_mode_ &&
+            !dirty_language_) {
+            return;
+        }
+    }
+    bool expected = false;
+    if (!commit_task_running_.compare_exchange_strong(expected, true)) {
+        return;
+    }
+    // Offload NVS commit and camera UART communication to a background task
+    // so neither LVGL callbacks nor esp_timer's system daemon thread ever block.
+    BaseType_t ret = xTaskCreate(
+        [](void* task_arg) {
+            auto* s = static_cast<WatcherSettingsUi*>(task_arg);
+            if (s != nullptr) {
+                s->CommitPendingSettings();
+                s->commit_task_running_.store(false);
+                s->DispatchAsyncNvsCommit();
+            }
+            vTaskDelete(nullptr);
+        },
+        "ui_nvs_commit", 3072, this, 3, nullptr);
+    if (ret != pdPASS) {
+        commit_task_running_.store(false);
+        ESP_LOGW(TAG, "Failed to spawn ui_nvs_commit task; rescheduling timer");
+        ScheduleNvsCommit();
+    }
+}
+
 void WatcherSettingsUi::NvsCommitTimerCallback(void* arg) {
     auto* self = static_cast<WatcherSettingsUi*>(arg);
     if (self == nullptr) return;
-    // Offload NVS commit and camera UART communication to a background task
-    // to avoid blocking ESP-IDF's esp_timer system daemon thread.
-    xTaskCreate([](void* task_arg) {
-        auto* s = static_cast<WatcherSettingsUi*>(task_arg);
-        if (s != nullptr) {
-            s->CommitPendingSettings();
-        }
-        vTaskDelete(nullptr);
-    }, "ui_nvs_commit", 3072, self, 3, nullptr);
+    self->DispatchAsyncNvsCommit();
 }
 
 void WatcherSettingsUi::CommitPendingSettings() {
-    int brightness_to_save = -1;
-    int threshold_to_save = -1;
-    int interval_to_save = -1;
-    int vision_mode_to_apply = -1;
+    while (true) {
+        int brightness_to_save = -1;
+        int threshold_to_save = -1;
+        int interval_to_save = -1;
+        int vision_mode_to_apply = -1;
+        bool language_changed = false;
+        WatcherLanguageMode language_to_save = WatcherLanguageMode::Zh;
+        LanguageChangedCallback lang_cb;
 
-    {
-        std::lock_guard<std::recursive_mutex> lock(mutex_);
-        if (dirty_brightness_) {
-            brightness_to_save = pending_brightness_;
-            dirty_brightness_ = false;
+        {
+            std::lock_guard<std::recursive_mutex> lock(mutex_);
+            if (dirty_brightness_) {
+                brightness_to_save = pending_brightness_;
+                dirty_brightness_ = false;
+            }
+            if (dirty_threshold_) {
+                threshold_to_save = static_cast<int>(std::round(pending_threshold_ * 100.0f));
+                dirty_threshold_ = false;
+            }
+            if (dirty_interval_) {
+                interval_to_save = pending_interval_;
+                dirty_interval_ = false;
+            }
+            if (dirty_vision_mode_) {
+                vision_mode_to_apply = pending_vision_mode_;
+                dirty_vision_mode_ = false;
+            }
+            if (dirty_language_) {
+                dirty_language_ = false;
+                if (language_mode_ != committed_language_mode_) {
+                    language_to_save = language_mode_;
+                    committed_language_mode_ = language_mode_;
+                    language_changed = true;
+                    lang_cb = language_changed_cb_;
+                }
+            }
         }
-        if (dirty_threshold_) {
-            threshold_to_save = static_cast<int>(std::round(pending_threshold_ * 100.0f));
-            dirty_threshold_ = false;
-        }
-        if (dirty_interval_) {
-            interval_to_save = pending_interval_;
-            dirty_interval_ = false;
-        }
-        if (dirty_vision_mode_) {
-            vision_mode_to_apply = pending_vision_mode_;
-            dirty_vision_mode_ = false;
-        }
-    }
 
-    if (brightness_to_save >= 0) {
-        Settings s("display", true);
-        s.SetInt("brightness", brightness_to_save);
-        ESP_LOGI(TAG, "Committed brightness to NVS: %d", brightness_to_save);
-    }
-    if (threshold_to_save >= 0) {
-        Settings s("face", true);
-        s.SetInt("threshold", threshold_to_save);
-        ESP_LOGI(TAG, "Committed face threshold to NVS: %d%%", threshold_to_save);
-    }
-    if (interval_to_save >= 0) {
-        Settings sm("model", true);
-        sm.SetInt("interval", interval_to_save);
-        ESP_LOGI(TAG, "Committed interval to NVS: %ds", interval_to_save);
-    }
-    if (vision_mode_to_apply >= 0 && camera_ != nullptr) {
-        // Applied outside the lock: SetVisionWakeMode writes NVS and toggles
-        // the recognition engines, and the knob changes only the highlight
-        // until the user stops turning.
-        camera_->SetVisionWakeMode(vision_mode_to_apply);
+        if (brightness_to_save < 0 && threshold_to_save < 0 && interval_to_save < 0 &&
+            vision_mode_to_apply < 0 && !language_changed) {
+            break;
+        }
+
+        if (brightness_to_save >= 0) {
+            Settings s("display", true);
+            s.SetInt("brightness", brightness_to_save);
+            ESP_LOGI(TAG, "Committed brightness to NVS: %d", brightness_to_save);
+        }
+        if (threshold_to_save >= 0) {
+            Settings s("face", true);
+            s.SetInt("threshold", threshold_to_save);
+            ESP_LOGI(TAG, "Committed face threshold to NVS: %d%%", threshold_to_save);
+        }
+        if (interval_to_save >= 0) {
+            Settings sm("model", true);
+            sm.SetInt("interval", interval_to_save);
+            ESP_LOGI(TAG, "Committed interval to NVS: %ds", interval_to_save);
+        }
+        if (vision_mode_to_apply >= 0 && camera_ != nullptr) {
+            // Applied outside the lock: SetVisionWakeMode writes NVS and toggles
+            // the recognition engines, and the knob changes only the highlight
+            // until the user stops turning.
+            camera_->SetVisionWakeMode(vision_mode_to_apply);
+        }
+        if (language_changed) {
+            const char* code = LanguageModeToCode(language_to_save);
+            Settings sys("system", true);
+            sys.SetString("language", code);
+            ESP_LOGI(TAG, "Committed language to NVS: %s", code);
+            if (lang_cb) {
+                lang_cb(code);
+            }
+        }
     }
 }
 
@@ -725,7 +871,7 @@ void WatcherSettingsUi::FlushPendingChanges() {
     if (nvs_timer_ != nullptr) {
         esp_timer_stop(nvs_timer_);
     }
-    CommitPendingSettings();
+    DispatchAsyncNvsCommit();
 }
 
 void WatcherSettingsUi::Open(WatcherSettingsPage page) {
@@ -787,6 +933,8 @@ void WatcherSettingsUi::Open(WatcherSettingsPage page) {
     pending_threshold_ = FaceRecognition::GetInstance().GetMatchThreshold();
 
     if (current_page_ == WatcherSettingsPage::QuickSettings) {
+        quick_focus_ = 0;
+        quick_editing_brightness_ = false;
         BuildQuickSettingsPage();
     } else if (current_page_ == WatcherSettingsPage::VisionMode) {
         BuildVisionModePage();
@@ -900,16 +1048,22 @@ void WatcherSettingsUi::FinishClose() {
 
 void WatcherSettingsUi::BuildQuickSettingsPage() {
     auto pal = GetPalette();
+    static constexpr int kQuickCardH = 54;
+    static constexpr int kQuickCapsule = 40;
 
     lv_label_set_text(title_label_, Tr("设定", "Settings"));
+    // 54 + 6 + 82 + 6 + 54 + 6 + 54 + 6 + 40 = 308px <= kContentH (314px):
+    // every row sits inside the 412px circular safe band without scrolling.
+    lv_obj_set_style_pad_row(content_card_, 6, 0);
 
     // --- Wi-Fi status + reconfiguration -------------------------------------
-    wifi_card_ = CreateCard(content_card_, kCardW, 68, pal.card, pal.card_border);
+    wifi_card_ = CreateCard(content_card_, kCardW, kQuickCardH, pal.card, pal.card_border);
+    lv_obj_set_style_pad_ver(wifi_card_, 6, 0);
     lv_obj_set_flex_flow(wifi_card_, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(wifi_card_, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_column(wifi_card_, 12, 0);
 
-    wifi_icon_label_ = CreateIconCapsule(wifi_card_, MATERIAL_SYMBOLS_WIFI, pal);
+    wifi_icon_label_ = CreateIconCapsule(wifi_card_, MATERIAL_SYMBOLS_WIFI, pal, kQuickCapsule);
 
     wifi_ssid_label_ = lv_label_create(wifi_card_);
     lv_obj_set_style_text_font(wifi_ssid_label_, GetTextFont(), 0);
@@ -935,7 +1089,7 @@ void WatcherSettingsUi::BuildQuickSettingsPage() {
     }
 
     wifi_reconfig_btn_ = lv_button_create(wifi_card_);
-    lv_obj_set_size(wifi_reconfig_btn_, 38, 38);
+    lv_obj_set_size(wifi_reconfig_btn_, 36, 36);
     lv_obj_set_style_radius(wifi_reconfig_btn_, LV_RADIUS_CIRCLE, 0);
     lv_obj_set_style_bg_color(wifi_reconfig_btn_, pal.btn_bg, 0);
     lv_obj_set_style_border_width(wifi_reconfig_btn_, 1, 0);
@@ -952,11 +1106,13 @@ void WatcherSettingsUi::BuildQuickSettingsPage() {
     lv_obj_center(wifi_reconfig_icon_);
 
     // --- Brightness ---------------------------------------------------------
-    bri_box_ = CreateCard(content_card_, kCardW, 94, pal.card_elev, pal.card_border);
+    bri_box_ = CreateCard(content_card_, kCardW, 82, pal.card_elev, pal.card_border);
+    lv_obj_set_style_pad_ver(bri_box_, 7, 0);
+    lv_obj_set_style_pad_row(bri_box_, 4, 0);
     lv_obj_set_flex_flow(bri_box_, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(bri_box_, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
 
-    lv_obj_t* bri_row = CreateValueRow(bri_box_, MATERIAL_SYMBOLS_BRIGHTNESS_6, pal);
+    lv_obj_t* bri_row = CreateValueRow(bri_box_, MATERIAL_SYMBOLS_BRIGHTNESS_6, pal, kQuickCapsule);
 
     bri_title_label_ = lv_label_create(bri_row);
     lv_label_set_text(bri_title_label_, Tr("屏幕亮度", "Brightness"));
@@ -979,14 +1135,14 @@ void WatcherSettingsUi::BuildQuickSettingsPage() {
 
     // --- Theme --------------------------------------------------------------
     theme_btn_ = lv_button_create(content_card_);
-    lv_obj_set_size(theme_btn_, kCardW, 68);
+    lv_obj_set_size(theme_btn_, kCardW, kQuickCardH);
     lv_obj_set_style_bg_color(theme_btn_, pal.card, 0);
     lv_obj_set_style_bg_opa(theme_btn_, LV_OPA_COVER, 0);
     lv_obj_set_style_radius(theme_btn_, kCardRadius, 0);
     lv_obj_set_style_border_width(theme_btn_, 1, 0);
     lv_obj_set_style_border_color(theme_btn_, pal.card_border, 0);
     lv_obj_set_style_pad_hor(theme_btn_, 14, 0);
-    lv_obj_set_style_pad_ver(theme_btn_, 10, 0);
+    lv_obj_set_style_pad_ver(theme_btn_, 6, 0);
     lv_obj_set_style_pad_column(theme_btn_, 12, 0);
     ConfigureListChild(theme_btn_);
     lv_obj_set_flex_flow(theme_btn_, LV_FLEX_FLOW_ROW);
@@ -994,7 +1150,7 @@ void WatcherSettingsUi::BuildQuickSettingsPage() {
     ApplyCardPressFeedback(theme_btn_, pal);
     lv_obj_add_event_cb(theme_btn_, ThemeButtonCallback, LV_EVENT_CLICKED, this);
 
-    CreateIconCapsule(theme_btn_, MATERIAL_SYMBOLS_EYEGLASSES, pal);
+    CreateIconCapsule(theme_btn_, MATERIAL_SYMBOLS_EYEGLASSES, pal, kQuickCapsule);
 
     theme_title_label_ = lv_label_create(theme_btn_);
     lv_label_set_text(theme_title_label_, Tr("外观风格", "Theme"));
@@ -1011,8 +1167,43 @@ void WatcherSettingsUi::BuildQuickSettingsPage() {
     lv_obj_set_style_text_align(theme_val_label_, LV_TEXT_ALIGN_RIGHT, 0);
     lv_obj_remove_flag(theme_val_label_, LV_OBJ_FLAG_CLICKABLE);
 
+    // --- Language -----------------------------------------------------------
+    lang_btn_ = lv_button_create(content_card_);
+    lv_obj_set_size(lang_btn_, kCardW, kQuickCardH);
+    lv_obj_set_style_bg_color(lang_btn_, pal.card, 0);
+    lv_obj_set_style_bg_opa(lang_btn_, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(lang_btn_, kCardRadius, 0);
+    lv_obj_set_style_border_width(lang_btn_, 1, 0);
+    lv_obj_set_style_border_color(lang_btn_, pal.card_border, 0);
+    lv_obj_set_style_pad_hor(lang_btn_, 14, 0);
+    lv_obj_set_style_pad_ver(lang_btn_, 6, 0);
+    lv_obj_set_style_pad_column(lang_btn_, 12, 0);
+    ConfigureListChild(lang_btn_);
+    lv_obj_set_flex_flow(lang_btn_, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(lang_btn_, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
+                          LV_FLEX_ALIGN_CENTER);
+    ApplyCardPressFeedback(lang_btn_, pal);
+    lv_obj_add_event_cb(lang_btn_, LanguageButtonCallback, LV_EVENT_CLICKED, this);
+
+    CreateIconCapsule(lang_btn_, MATERIAL_SYMBOLS_LANGUAGE, pal, kQuickCapsule);
+
+    lang_title_label_ = lv_label_create(lang_btn_);
+    lv_label_set_text(lang_title_label_, Tr("语言", "Language"));
+    lv_obj_set_style_text_font(lang_title_label_, GetTextFont(), 0);
+    lv_obj_set_style_text_color(lang_title_label_, pal.text_pri, 0);
+    lv_obj_remove_flag(lang_title_label_, LV_OBJ_FLAG_CLICKABLE);
+
+    lang_val_label_ = lv_label_create(lang_btn_);
+    lv_label_set_text(lang_val_label_, GetLanguageValueText());
+    lv_obj_set_style_text_font(lang_val_label_, GetTextFont(), 0);
+    lv_obj_set_style_text_color(lang_val_label_, pal.accent, 0);
+    lv_obj_set_flex_grow(lang_val_label_, 1);
+    lv_obj_set_style_text_align(lang_val_label_, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_obj_remove_flag(lang_val_label_, LV_OBJ_FLAG_CLICKABLE);
+
     // --- Close --------------------------------------------------------------
-    CreateCloseButton(content_card_, pal);
+    CreateCloseButton(content_card_, pal, 40);
+    UpdateQuickFocusUi();
 }
 
 void WatcherSettingsUi::OnSwitchWifiClicked() {
@@ -1358,6 +1549,73 @@ void WatcherSettingsUi::UpdateThresholdUi(float threshold) {
     }
 }
 
+void WatcherSettingsUi::UpdateQuickFocusUi() {
+    if (current_page_ != WatcherSettingsPage::QuickSettings || root_ == nullptr) {
+        return;
+    }
+    auto pal = GetPalette();
+    if (bri_box_ != nullptr) {
+        const bool active = (quick_focus_ == 0);
+        lv_obj_set_style_bg_color(
+            bri_box_, (active && quick_editing_brightness_) ? pal.card_active : pal.card_elev, 0);
+        lv_obj_set_style_border_color(bri_box_, active ? pal.accent : pal.card_border, 0);
+        lv_obj_set_style_border_width(bri_box_, active ? 2 : 1, 0);
+    }
+    if (theme_btn_ != nullptr) {
+        const bool active = (quick_focus_ == 1);
+        lv_obj_set_style_border_color(theme_btn_, active ? pal.accent : pal.card_border, 0);
+        lv_obj_set_style_border_width(theme_btn_, active ? 2 : 1, 0);
+    }
+    if (lang_btn_ != nullptr) {
+        const bool active = (quick_focus_ == 2);
+        lv_obj_set_style_border_color(lang_btn_, active ? pal.accent : pal.card_border, 0);
+        lv_obj_set_style_border_width(lang_btn_, active ? 2 : 1, 0);
+    }
+    if (close_btn_ != nullptr) {
+        const bool active = (quick_focus_ == 3);
+        lv_obj_set_style_border_color(close_btn_, active ? pal.accent : pal.btn_close_border, 0);
+        lv_obj_set_style_border_width(close_btn_, active ? 2 : 1, 0);
+    }
+}
+
+void WatcherSettingsUi::ToggleTheme() {
+    auto& theme_mgr = LvglThemeManager::GetInstance();
+    if (drawer_state_ != DrawerState::Open) {
+        return;
+    }
+    bool is_dark = display_->GetTheme() && display_->GetTheme()->name() == "dark";
+    auto* next_theme = theme_mgr.GetTheme(is_dark ? "light" : "dark");
+    if (next_theme != nullptr) {
+        display_->SetTheme(next_theme);
+        ApplyThemeToRoot();
+        ClearWidgetPointers();
+        lv_obj_clean(content_card_);
+        if (current_page_ == WatcherSettingsPage::QuickSettings) {
+            BuildQuickSettingsPage();
+        } else if (current_page_ == WatcherSettingsPage::VisionMode) {
+            BuildVisionModePage();
+        } else if (current_page_ == WatcherSettingsPage::Parameters) {
+            BuildParametersPage();
+        }
+        StyleHeader();
+    }
+}
+
+void WatcherSettingsUi::CycleLanguage() {
+    if (drawer_state_ != DrawerState::Open) {
+        return;
+    }
+    {
+        std::lock_guard<std::recursive_mutex> guard(mutex_);
+        int next = (static_cast<int>(language_mode_) + 1) % 3;
+        language_mode_ = static_cast<WatcherLanguageMode>(next);
+        language_ = ResolveUiLanguage(language_mode_);
+        dirty_language_ = true;
+    }
+    RefreshLocalizedText();
+    ScheduleNvsCommit();
+}
+
 void WatcherSettingsUi::OnKnobRotate(bool clockwise) {
     DisplayLockGuard lock(display_);
     if (!IsOpen()) {
@@ -1365,18 +1623,25 @@ void WatcherSettingsUi::OnKnobRotate(bool clockwise) {
     }
 
     if (current_page_ == WatcherSettingsPage::QuickSettings) {
-        {
-            std::lock_guard<std::recursive_mutex> guard(mutex_);
-            pending_brightness_ += (clockwise ? 5 : -5);
-            if (pending_brightness_ > 100) pending_brightness_ = 100;
-            if (pending_brightness_ < 10) pending_brightness_ = 10;
-            dirty_brightness_ = true;
+        if (quick_editing_brightness_) {
+            {
+                std::lock_guard<std::recursive_mutex> guard(mutex_);
+                pending_brightness_ += (clockwise ? 5 : -5);
+                if (pending_brightness_ > 100)
+                    pending_brightness_ = 100;
+                if (pending_brightness_ < 10)
+                    pending_brightness_ = 10;
+                dirty_brightness_ = true;
+            }
+            UpdateBrightnessUi(pending_brightness_);
+            if (backlight_ != nullptr) {
+                backlight_->SetBrightness(pending_brightness_, false);
+            }
+            ScheduleNvsCommit();
+        } else {
+            quick_focus_ = (quick_focus_ + (clockwise ? 1 : 3)) % 4;
+            UpdateQuickFocusUi();
         }
-        UpdateBrightnessUi(pending_brightness_);
-        if (backlight_ != nullptr) {
-            backlight_->SetBrightness(pending_brightness_, false);
-        }
-        ScheduleNvsCommit();
     } else if (current_page_ == WatcherSettingsPage::VisionMode) {
         bool has_face_model = (camera_ != nullptr && camera_->IsFaceModelAvailable());
         {
@@ -1416,6 +1681,27 @@ void WatcherSettingsUi::OnKnobRotate(bool clockwise) {
 }
 
 void WatcherSettingsUi::OnKnobClick() {
+    {
+        DisplayLockGuard lock(display_);
+        if (!IsOpen()) {
+            return;
+        }
+        if (current_page_ == WatcherSettingsPage::QuickSettings) {
+            if (quick_focus_ == 0) {
+                quick_editing_brightness_ = !quick_editing_brightness_;
+                UpdateQuickFocusUi();
+                return;
+            }
+            if (quick_focus_ == 1) {
+                ToggleTheme();
+                return;
+            }
+            if (quick_focus_ == 2) {
+                CycleLanguage();
+                return;
+            }
+        }
+    }
     Close(true);
 }
 
@@ -1590,6 +1876,9 @@ void WatcherSettingsUi::BrightnessSliderCallback(lv_event_t* e) {
         self->pending_brightness_ = val;
         self->dirty_brightness_ = true;
     }
+    self->quick_focus_ = 0;
+    self->quick_editing_brightness_ = false;
+    self->UpdateQuickFocusUi();
     self->UpdateBrightnessUi(val);
     if (self->backlight_ != nullptr) {
         self->backlight_->SetBrightness(val, false);
@@ -1599,24 +1888,17 @@ void WatcherSettingsUi::BrightnessSliderCallback(lv_event_t* e) {
 
 void WatcherSettingsUi::ThemeButtonCallback(lv_event_t* e) {
     auto* self = static_cast<WatcherSettingsUi*>(lv_event_get_user_data(e));
-    auto& theme_mgr = LvglThemeManager::GetInstance();
-    if (self->drawer_state_ != DrawerState::Open) return;
-    bool is_dark = self->display_->GetTheme() && self->display_->GetTheme()->name() == "dark";
-    auto* next_theme = theme_mgr.GetTheme(is_dark ? "light" : "dark");
-    if (next_theme != nullptr) {
-        self->display_->SetTheme(next_theme);
-        self->ApplyThemeToRoot();
-        self->ClearWidgetPointers();
-        lv_obj_clean(self->content_card_);
-        if (self->current_page_ == WatcherSettingsPage::QuickSettings) {
-            self->BuildQuickSettingsPage();
-        } else if (self->current_page_ == WatcherSettingsPage::VisionMode) {
-            self->BuildVisionModePage();
-        } else if (self->current_page_ == WatcherSettingsPage::Parameters) {
-            self->BuildParametersPage();
-        }
-        self->StyleHeader();
-    }
+    self->quick_focus_ = 1;
+    self->quick_editing_brightness_ = false;
+    self->ToggleTheme();
+}
+
+void WatcherSettingsUi::LanguageButtonCallback(lv_event_t* e) {
+    auto* self = static_cast<WatcherSettingsUi*>(lv_event_get_user_data(e));
+    self->quick_focus_ = 2;
+    self->quick_editing_brightness_ = false;
+    self->CycleLanguage();
+    self->UpdateQuickFocusUi();
 }
 
 void WatcherSettingsUi::ModeButtonCallback(lv_event_t* e) {

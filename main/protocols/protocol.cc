@@ -23,6 +23,11 @@ void Protocol::AddClientCapabilities(cJSON* root, bool include_text_font) {
     cJSON_AddBoolToObject(features, "glyph_push", capability.glyph_push);
     cJSON_AddBoolToObject(features, "ui_selector", Board::GetInstance().HasUiSelector());
 
+    auto language = Board::GetInstance().GetLanguageCode();
+    if (!language.empty() && cJSON_GetObjectItemCaseSensitive(root, "language") == nullptr) {
+        cJSON_AddStringToObject(root, "language", language.c_str());
+    }
+
     if (!include_text_font || !capability.glyph_push) {
         return;
     }

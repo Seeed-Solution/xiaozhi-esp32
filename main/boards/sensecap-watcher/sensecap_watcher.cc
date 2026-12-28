@@ -694,6 +694,11 @@ private:
             [this]() { return (int)BatterygetPercent(false); },
             [this]() { return BatterygetVoltage(); }
         );
+        settings_ui_->SetLanguageChangedCallback([this](const std::string& lang_code) {
+            ESP_LOGI(TAG, "Language changed to '%s'; closing open audio channel if any",
+                     lang_code.c_str());
+            Application::GetInstance().CloseAudioChannelIfOpened();
+        });
 
         display_->SetGestureCallback([this](lv_dir_t dir) {
             power_save_timer_->WakeUp();
@@ -729,6 +734,9 @@ private:
                 power_save_timer_->WakeUp();
             }
         });
+        option_selector_ui_->SetIsEnglishProvider([this]() {
+            return settings_ui_ && settings_ui_->GetLanguage() == WatcherUiLanguage::En;
+        });
 
         auto& mcp_server = McpServer::GetInstance();
         mcp_server.AddUserOnlyTool(
@@ -736,10 +744,10 @@ private:
             "Show interactive touch/knob option selector overlay on Watcher screen.",
             PropertyList({
                 Property("id", kPropertyTypeString),
-                Property("title", kPropertyTypeString, std::string("请选择")),
+                Property("title", kPropertyTypeString, std::string("")),
                 Property("options", kPropertyTypeString),
                 Property("timeout_sec", kPropertyTypeInteger, 45, 5, 120),
-                Property("cancel_label", kPropertyTypeString, std::string("取消")),
+                Property("cancel_label", kPropertyTypeString, std::string("")),
             }),
             [this](const PropertyList& properties) -> ReturnValue {
                 std::string id = properties["id"].value<std::string>();
@@ -1522,6 +1530,14 @@ public:
         if (option_selector_ui_) {
             option_selector_ui_->Dismiss("");
         }
+    }
+    virtual std::string GetLanguageCode() const override {
+        if (settings_ui_) {
+            return settings_ui_->GetLanguageCode();
+        }
+        Settings system_settings("system", false);
+        return WatcherSettingsUi::LanguageModeToCode(
+            WatcherSettingsUi::ParseLanguageCode(system_settings.GetString("language", "")));
     }
 
     virtual Display* GetDisplay() override {
