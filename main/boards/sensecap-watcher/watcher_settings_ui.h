@@ -1,12 +1,13 @@
 #ifndef WATCHER_SETTINGS_UI_H
 #define WATCHER_SETTINGS_UI_H
 
-#include "display/lcd_display.h"
+#include <esp_timer.h>
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
-#include <esp_timer.h>
+#include "display/lcd_display.h"
 
 class Backlight;
 class SscmaCamera;
@@ -21,6 +22,8 @@ enum class WatcherUiLanguage {
     Zh = 0,
     En = 1
 };
+
+enum class WatcherLanguageMode { Zh = 0, En = 1, Auto = 2 };
 
 enum class DrawerState {
     Closed,
@@ -61,6 +64,7 @@ class WatcherSettingsUi {
 public:
     using CloseCallback = std::function<void()>;
     using ActivityCallback = std::function<void()>;
+    using LanguageChangedCallback = std::function<void(const std::string& language_code)>;
 
     WatcherSettingsUi(LcdDisplay* display, CloseCallback close_cb);
     ~WatcherSettingsUi();
@@ -68,6 +72,10 @@ public:
     void SetBacklight(Backlight* backlight) { backlight_ = backlight; }
     void SetCamera(SscmaCamera* camera) { camera_ = camera; }
     void SetActivityCallback(ActivityCallback cb) { activity_cb_ = std::move(cb); }
+    void SetLanguageChangedCallback(LanguageChangedCallback cb) {
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        language_changed_cb_ = std::move(cb);
+    }
     void SetBatteryInfoProvider(std::function<int()> get_battery_percent,
                                 std::function<uint16_t()> get_battery_voltage) {
         get_battery_percent_ = std::move(get_battery_percent);
@@ -81,9 +89,16 @@ public:
     WatcherSettingsPage GetCurrentPage() const;
 
     // Language support
-    WatcherUiLanguage GetLanguage() const { return language_; }
+    static WatcherLanguageMode DefaultLanguageMode();
+    static WatcherLanguageMode ParseLanguageCode(const std::string& code);
+    static const char* LanguageModeToCode(WatcherLanguageMode mode);
+    static WatcherUiLanguage ResolveUiLanguage(WatcherLanguageMode mode);
+
+    WatcherUiLanguage GetLanguage() const;
+    WatcherLanguageMode GetLanguageMode() const;
+    std::string GetLanguageCode() const;
     const char* Tr(const char* zh, const char* en) const {
-        return language_ == WatcherUiLanguage::Zh ? zh : en;
+        return GetLanguage() == WatcherUiLanguage::Zh ? zh : en;
     }
     void RefreshLocalizedText();
 
@@ -112,23 +127,29 @@ private:
     void BuildHeader();
     void StyleHeader();
     void BuildContentList(bool scrollable);
-    lv_obj_t* CreateIconCapsule(lv_obj_t* parent, const char* symbol,
-                                const WatcherUiPalette& pal);
-    lv_obj_t* CreateCloseButton(lv_obj_t* parent, const WatcherUiPalette& pal);
+    lv_obj_t* CreateIconCapsule(lv_obj_t* parent, const char* symbol, const WatcherUiPalette& pal,
+                                int size = 46);
+    lv_obj_t* CreateCloseButton(lv_obj_t* parent, const WatcherUiPalette& pal, int height = 42);
     lv_obj_t* CreateCard(lv_obj_t* parent, int width, int height,
                          lv_color_t bg, lv_color_t border);
-    lv_obj_t* CreateValueRow(lv_obj_t* parent, const char* symbol,
-                             const WatcherUiPalette& pal);
+    lv_obj_t* CreateValueRow(lv_obj_t* parent, const char* symbol, const WatcherUiPalette& pal,
+                             int row_height = 46);
     lv_obj_t* CreateSlider(lv_obj_t* parent, const WatcherUiPalette& pal,
                            int width, int min, int max, int value);
     void ApplyCardPressFeedback(lv_obj_t* obj, const WatcherUiPalette& pal);
     bool MatchesDismissGesture(int dx, int dy, bool allow_tap) const;
+
+    const char* GetLanguageValueText() const;
+    void UpdateQuickFocusUi();
+    void ToggleTheme();
+    void CycleLanguage();
 
     void UpdateBrightnessUi(int brightness);
     void UpdateVisionModeUi(int mode);
     void UpdateThresholdUi(float threshold);
 
     void ScheduleNvsCommit();
+    void DispatchAsyncNvsCommit();
     static void NvsCommitTimerCallback(void* arg);
     void CommitPendingSettings();
     void FlushPendingChanges();
@@ -137,6 +158,7 @@ private:
     LcdDisplay* display_;
     CloseCallback close_cb_;
     ActivityCallback activity_cb_;
+    LanguageChangedCallback language_changed_cb_;
     Backlight* backlight_ = nullptr;
     SscmaCamera* camera_ = nullptr;
     std::function<int()> get_battery_percent_;
@@ -170,6 +192,10 @@ private:
     lv_obj_t* theme_title_label_ = nullptr;
     lv_obj_t* theme_val_label_ = nullptr;
 
+    lv_obj_t* lang_btn_ = nullptr;
+    lv_obj_t* lang_title_label_ = nullptr;
+    lv_obj_t* lang_val_label_ = nullptr;
+
     // Vision Mode elements
     lv_obj_t* mode_btns_[4] = {nullptr, nullptr, nullptr, nullptr};
     lv_obj_t* mode_labels_[4] = {nullptr, nullptr, nullptr, nullptr};
@@ -200,7 +226,11 @@ private:
     lv_obj_t* face_count_label_ = nullptr;
 
     WatcherSettingsPage current_page_ = WatcherSettingsPage::QuickSettings;
+    WatcherLanguageMode language_mode_ = WatcherLanguageMode::Zh;
+    WatcherLanguageMode committed_language_mode_ = WatcherLanguageMode::Zh;
     WatcherUiLanguage language_ = WatcherUiLanguage::Zh;
+    int quick_focus_ = 0;  // 0=Brightness, 1=Theme, 2=Language, 3=Close
+    bool quick_editing_brightness_ = false;
     int pending_brightness_ = 80;
     int pending_vision_mode_ = 0;
     float pending_threshold_ = 0.60f;
@@ -210,6 +240,8 @@ private:
     bool dirty_threshold_ = false;
     bool dirty_interval_ = false;
     bool dirty_vision_mode_ = false;
+    bool dirty_language_ = false;
+    std::atomic<bool> commit_task_running_{false};
 
     esp_timer_handle_t nvs_timer_ = nullptr;
 
@@ -222,6 +254,7 @@ private:
     static void WifiButtonCallback(lv_event_t* e);
     static void BrightnessSliderCallback(lv_event_t* e);
     static void ThemeButtonCallback(lv_event_t* e);
+    static void LanguageButtonCallback(lv_event_t* e);
     static void ModeButtonCallback(lv_event_t* e);
     static void ThresholdSliderCallback(lv_event_t* e);
     static void IntervalButtonCallback(lv_event_t* e);

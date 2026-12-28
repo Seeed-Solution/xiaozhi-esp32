@@ -172,9 +172,13 @@ void WatcherOptionSelectorUi::Show(const std::string& id, const std::string& tit
         lv_obj_remove_flag(
             root_, static_cast<lv_obj_flag_t>(LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_GESTURE_BUBBLE));
 
+        const bool is_english = is_english_provider_ && is_english_provider_();
+        const char* default_title = is_english ? "Select Option" : "请选择";
+        const char* default_cancel = is_english ? "Cancel" : "取消";
+
         // Header title inside circular bezel
         lv_obj_t* header = lv_label_create(root_);
-        lv_label_set_text(header, title.empty() ? "请选择物料" : title.c_str());
+        lv_label_set_text(header, title.empty() ? default_title : title.c_str());
         lv_obj_set_width(header, 236);
         lv_label_set_long_mode(header, LV_LABEL_LONG_SCROLL_CIRCULAR);
         lv_obj_set_style_text_align(header, LV_TEXT_ALIGN_CENTER, 0);
@@ -289,7 +293,8 @@ void WatcherOptionSelectorUi::Show(const std::string& id, const std::string& tit
         lv_obj_add_flag(cancel_btn_, LV_OBJ_FLAG_CLICKABLE);
 
         cancel_label_ = lv_label_create(cancel_btn_);
-        lv_label_set_text(cancel_label_, cancel_label.empty() ? "取消" : cancel_label.c_str());
+        lv_label_set_text(cancel_label_,
+                          cancel_label.empty() ? default_cancel : cancel_label.c_str());
         lv_obj_set_style_text_font(cancel_label_, cjk_font, 0);
         lv_obj_center(cancel_label_);
 

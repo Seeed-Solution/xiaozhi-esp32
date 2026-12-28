@@ -267,6 +267,7 @@ bool MqttProtocol::SendAudio(std::unique_ptr<AudioStreamPacket> packet) {
 
 void MqttProtocol::CloseAudioChannel(bool send_goodbye) {
     awaiting_hello_ = false;
+    ClearHelloLanguage();
     std::shared_ptr<Udp> udp;
     {
         std::lock_guard<std::mutex> lock(channel_mutex_);
@@ -323,8 +324,10 @@ bool MqttProtocol::OpenAudioChannel() {
     xEventGroupClearBits(event_group_handle_, MQTT_PROTOCOL_SERVER_HELLO_EVENT);
 
     auto message = GetHelloMessage();
+    SetHelloLanguage(ExtractHelloLanguage(message));
     if (!SendText(message)) {
         awaiting_hello_ = false;
+        ClearHelloLanguage();
         return false;
     }
 
@@ -333,12 +336,14 @@ bool MqttProtocol::OpenAudioChannel() {
                                            pdTRUE, pdFALSE, pdMS_TO_TICKS(10000));
     awaiting_hello_ = false;
     if (!(bits & MQTT_PROTOCOL_SERVER_HELLO_EVENT)) {
+        ClearHelloLanguage();
         ESP_LOGE(TAG, "Failed to receive server hello");
         SetError(Lang::Strings::SERVER_TIMEOUT);
         return false;
     }
 
     if (!hello_valid_) {
+        ClearHelloLanguage();
         SetError(Lang::Strings::SERVER_ERROR, "udp_probe negotiation failed");
         return false;
     }

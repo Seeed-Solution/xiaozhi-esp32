@@ -20,15 +20,17 @@ public:
     using SelectCallback =
         std::function<void(const std::string& id, int index, const std::string& action)>;
     using ActivityCallback = std::function<void()>;
+    using IsEnglishProvider = std::function<bool()>;
 
     WatcherOptionSelectorUi(LcdDisplay* display, SelectCallback select_cb);
     ~WatcherOptionSelectorUi();
 
     void SetActivityCallback(ActivityCallback cb) { activity_cb_ = std::move(cb); }
+    void SetIsEnglishProvider(IsEnglishProvider cb) { is_english_provider_ = std::move(cb); }
 
     void Show(const std::string& id, const std::string& title,
               const std::vector<WatcherOptionItem>& options, int timeout_sec = 45,
-              const std::string& cancel_label = "取消");
+              const std::string& cancel_label = "");
     void Dismiss(const std::string& id = "");
     bool IsOpen() const { return is_open_.load(std::memory_order_acquire); }
 
@@ -54,6 +56,7 @@ private:
     LcdDisplay* display_ = nullptr;
     SelectCallback select_cb_;
     ActivityCallback activity_cb_;
+    IsEnglishProvider is_english_provider_;
 
     mutable std::mutex mutex_;
     std::atomic<bool> is_open_{false};

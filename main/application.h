@@ -136,7 +136,22 @@ public:
     AecMode GetAecMode() const { return aec_mode_; }
     void PlaySound(const std::string_view& sound);
     AudioService& GetAudioService() { return audio_service_; }
-    
+
+    /**
+     * Request closing the current audio channel if opened (thread-safe).
+     * Schedules the close on the main task so the next session re-handshakes
+     * with updated client capabilities/language.
+     */
+    void CloseAudioChannelIfOpened();
+
+    /**
+     * Request closing the current audio channel only if its hello handshake
+     * language differs from the active target language (thread-safe).
+     * Prevents a delayed callback from tearing down a session that already
+     * opened with the updated language.
+     */
+    void CloseAudioChannelIfLanguageDiffers(const std::string& target_language);
+
     /**
      * Reset protocol resources (thread-safe)
      * Can be called from any task to release resources allocated after network connected

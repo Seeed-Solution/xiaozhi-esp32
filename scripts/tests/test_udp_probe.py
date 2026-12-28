@@ -310,6 +310,7 @@ struct MqttProtocol {
         ++failures;
     }
     void CloseAudioChannel(bool send_goodbye = true);
+    void ClearHelloLanguage() {}
     void InstallReceiver(std::shared_ptr<Udp>, uint64_t, std::shared_ptr<ProbeChannel>);
     void ArmProbeTimer(int64_t due);
     void ProcessPending();

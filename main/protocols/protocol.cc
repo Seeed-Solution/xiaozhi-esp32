@@ -23,6 +23,11 @@ void Protocol::AddClientCapabilities(cJSON* root, bool include_text_font) {
     cJSON_AddBoolToObject(features, "glyph_push", capability.glyph_push);
     cJSON_AddBoolToObject(features, "ui_selector", Board::GetInstance().HasUiSelector());
 
+    auto language = Board::GetInstance().GetLanguageCode();
+    if (!language.empty() && cJSON_GetObjectItemCaseSensitive(root, "language") == nullptr) {
+        cJSON_AddStringToObject(root, "language", language.c_str());
+    }
+
     if (!include_text_font || !capability.glyph_push) {
         return;
     }
@@ -154,4 +159,43 @@ bool Protocol::IsTimeout() const {
         ESP_LOGE(TAG, "Channel timeout %ld seconds", (long)duration.count());
     }
     return timeout;
+}
+
+std::string Protocol::ExtractHelloLanguage(const std::string& hello_json) {
+    if (hello_json.empty()) {
+        return "";
+    }
+    cJSON* root = cJSON_ParseWithLength(hello_json.data(), hello_json.size());
+    if (root == nullptr) {
+        return "";
+    }
+    std::string result;
+    const cJSON* language = cJSON_GetObjectItemCaseSensitive(root, "language");
+    if (cJSON_IsString(language) && language->valuestring != nullptr) {
+        result = language->valuestring;
+    }
+    cJSON_Delete(root);
+    return result;
+}
+
+bool Protocol::ShouldCloseForLanguageChange(const std::string& session_language,
+                                            const std::string& board_language,
+                                            const std::string& target_language) {
+    const std::string& effective_target = board_language.empty() ? target_language : board_language;
+    return session_language != effective_target;
+}
+
+std::string Protocol::hello_language() const {
+    std::lock_guard<std::mutex> lock(hello_language_mutex_);
+    return hello_language_;
+}
+
+void Protocol::SetHelloLanguage(const std::string& language) {
+    std::lock_guard<std::mutex> lock(hello_language_mutex_);
+    hello_language_ = language;
+}
+
+void Protocol::ClearHelloLanguage() {
+    std::lock_guard<std::mutex> lock(hello_language_mutex_);
+    hello_language_.clear();
 }

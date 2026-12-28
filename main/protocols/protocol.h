@@ -4,6 +4,7 @@
 #include <cJSON.h>
 #include <chrono>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -46,10 +47,15 @@ public:
 
     // Shared device capability source for transport hello and OTA protocol.features.
     static void AddClientCapabilities(cJSON* root, bool include_text_font = true);
+    static std::string ExtractHelloLanguage(const std::string& hello_json);
+    static bool ShouldCloseForLanguageChange(const std::string& session_language,
+                                             const std::string& board_language,
+                                             const std::string& target_language);
 
     inline int server_sample_rate() const { return server_sample_rate_; }
     inline int server_frame_duration() const { return server_frame_duration_; }
     inline const std::string& session_id() const { return session_id_; }
+    std::string hello_language() const;
 
     void OnIncomingAudio(std::function<void(std::unique_ptr<AudioStreamPacket> packet)> callback);
     void OnIncomingJson(std::function<void(const cJSON* root)> callback);
@@ -86,8 +92,12 @@ protected:
     int server_frame_duration_ = 60;
     bool error_occurred_ = false;
     std::string session_id_;
+    mutable std::mutex hello_language_mutex_;
+    std::string hello_language_;
     std::chrono::time_point<std::chrono::steady_clock> last_incoming_time_;
 
+    void SetHelloLanguage(const std::string& language);
+    void ClearHelloLanguage();
     virtual bool SendText(const std::string& text) = 0;
     virtual void SetError(const std::string& message);
     void SetError(const std::string& message, const std::string& detail);

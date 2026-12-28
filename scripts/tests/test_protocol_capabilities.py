@@ -74,8 +74,10 @@ class ProtocolCapabilitiesTest(unittest.TestCase):
             struct Board {
                 std::string body;
                 bool ui_selector = false;
+                std::string language_code;
                 static Board& GetInstance() { static Board board; return board; }
                 bool HasUiSelector() const { return ui_selector; }
+                std::string GetLanguageCode() const { return language_code; }
                 std::string GetSystemInfoJson() { return body; }
             };
         ''') + capabilities + "\n" + "\n".join(hello_methods) + r'''
@@ -87,6 +89,7 @@ class ProtocolCapabilitiesTest(unittest.TestCase):
             int main(int argc, char** argv) {
                 Assets::GetInstance().capability.glyph_push = argc > 1 && std::string(argv[1]) == "glyph";
                 Board::GetInstance().ui_selector = argc > 2 && std::string(argv[2]) == "ui_selector";
+                Board::GetInstance().language_code = argc > 3 ? std::string(argv[3]) : "";
                 MqttProtocol mqtt;
                 WebsocketProtocol ws;
                 std::cout << mqtt.GetHelloMessage() << '\n' << ws.GetHelloMessage() << '\n';
@@ -110,9 +113,14 @@ class ProtocolCapabilitiesTest(unittest.TestCase):
                 raise RuntimeError("Capability host compile failed:\n" + result.stderr)
             cls.binaries[aec] = binary
 
-    def messages(self, body, aec=False, glyph=False, ui_selector=False):
+    def messages(self, body, aec=False, glyph=False, ui_selector=False, language=""):
         result = subprocess.run(
-            [str(self.binaries[aec]), "glyph" if glyph else "", "ui_selector" if ui_selector else ""],
+            [
+                str(self.binaries[aec]),
+                "glyph" if glyph else "",
+                "ui_selector" if ui_selector else "",
+                language,
+            ],
             input=body, text=True, capture_output=True, check=True,
         )
 
@@ -171,6 +179,23 @@ class ProtocolCapabilitiesTest(unittest.TestCase):
             with self.subTest(body=body):
                 _, _, ota = self.messages(body)
                 self.assertIn("protocol", ota)
+
+    def test_hello_language_field_across_transports(self):
+        body = '{"version":2,"application":{"version":"2.5.4"},"uuid":"test-id"}'
+        for language in ("", "zh", "en", "auto"):
+            for glyph in (False, True):
+                with self.subTest(language=language, glyph=glyph):
+                    mqtt, ws, ota = self.messages(
+                        body, aec=False, glyph=glyph, ui_selector=True, language=language
+                    )
+                    if language:
+                        self.assertEqual(mqtt.get("language"), language)
+                        self.assertEqual(ws.get("language"), language)
+                        self.assertEqual(ota["protocol"].get("language"), language)
+                    else:
+                        self.assertNotIn("language", mqtt)
+                        self.assertNotIn("language", ws)
+                        self.assertNotIn("language", ota["protocol"])
 
 
 if __name__ == "__main__":

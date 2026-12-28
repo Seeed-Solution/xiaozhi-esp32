@@ -1971,6 +1971,47 @@ void Application::SetAecMode(AecMode mode) {
 
 void Application::PlaySound(const std::string_view& sound) { audio_service_.PlaySound(sound); }
 
+void Application::CloseAudioChannelIfOpened() {
+    Schedule([this]() {
+        if (protocol_ && protocol_->IsAudioChannelOpened()) {
+            ESP_LOGI(TAG, "Closing open audio channel to apply updated session settings");
+            preconnected_idle_channel_ = false;
+            CloseAudioChannel();
+            CancelTts();
+            pending_listening_start_ = false;
+            const auto state = GetDeviceState();
+            if (state == kDeviceStateSpeaking || state == kDeviceStateListening) {
+                SetDeviceState(kDeviceStateIdle);
+            }
+        }
+    });
+}
+
+void Application::CloseAudioChannelIfLanguageDiffers(const std::string& target_language) {
+    Schedule([this, target_language]() {
+        if (!protocol_ || !protocol_->IsAudioChannelOpened()) {
+            return;
+        }
+        const std::string session_lang = protocol_->hello_language();
+        const std::string board_lang = Board::GetInstance().GetLanguageCode();
+        if (!Protocol::ShouldCloseForLanguageChange(session_lang, board_lang, target_language)) {
+            ESP_LOGI(TAG, "Audio channel already using language '%s'; skip close",
+                     session_lang.c_str());
+            return;
+        }
+        ESP_LOGI(TAG, "Closing open audio channel (session_lang='%s', board='%s', target='%s')",
+                 session_lang.c_str(), board_lang.c_str(), target_language.c_str());
+        preconnected_idle_channel_ = false;
+        CloseAudioChannel();
+        CancelTts();
+        pending_listening_start_ = false;
+        const auto state = GetDeviceState();
+        if (state == kDeviceStateSpeaking || state == kDeviceStateListening) {
+            SetDeviceState(kDeviceStateIdle);
+        }
+    });
+}
+
 void Application::ResetProtocol() {
     Schedule([this]() {
         if (GetDeviceState() == kDeviceStateNotifying) {
