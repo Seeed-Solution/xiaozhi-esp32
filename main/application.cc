@@ -1931,6 +1931,16 @@ void Application::SendMcpMessage(std::string payload) {
     Schedule([this, payload = std::move(payload)]() { SendMcpMessageForSession(payload, 0); });
 }
 
+void Application::SendUiSelect(std::string id, int index, std::string action) {
+    Schedule([this, id = std::move(id), index, action = std::move(action)]() {
+        if (protocol_ && protocol_->IsAudioChannelOpened()) {
+            protocol_->SendUiSelect(id, index, action);
+        } else {
+            ESP_LOGW(TAG, "Ignoring ui_select (%s): audio channel not open", id.c_str());
+        }
+    });
+}
+
 void Application::SetAecMode(AecMode mode) {
     aec_mode_ = mode;
     Schedule([this]() {

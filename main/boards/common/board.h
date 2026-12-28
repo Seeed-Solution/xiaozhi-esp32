@@ -88,6 +88,9 @@ public:
     // (PowerSaveTimer::SetDeepSleepOnShutdown). Gates the "deep_sleep" web
     // config toggle: boards that never sleep at power off have no use for it.
     virtual bool SupportsDeepSleepPowerOff() { return false; }
+    // Whether the board exposes interactive on-screen option selection
+    // (self.ui.show_options / self.ui.dismiss_options + ui_select event).
+    virtual bool HasUiSelector() const { return false; }
     virtual std::string GetSystemInfoJson();
     static const char* ResetReasonName(esp_reset_reason_t reason);
     virtual void SetPowerSaveLevel(PowerSaveLevel level) = 0;

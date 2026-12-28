@@ -1,5 +1,6 @@
 #include "protocol.h"
 #include "assets.h"
+#include "board.h"
 
 #include <esp_log.h>
 
@@ -20,6 +21,7 @@ void Protocol::AddClientCapabilities(cJSON* root, bool include_text_font) {
     cJSON_AddBoolToObject(features, "aec", false);
 #endif
     cJSON_AddBoolToObject(features, "glyph_push", capability.glyph_push);
+    cJSON_AddBoolToObject(features, "ui_selector", Board::GetInstance().HasUiSelector());
 
     if (!include_text_font || !capability.glyph_push) {
         return;
@@ -123,6 +125,24 @@ void Protocol::SendMcpMessage(const std::string& payload) {
     message.append(payload);
     message.append(kSuffix, sizeof(kSuffix) - 1);
     SendText(message);
+}
+
+void Protocol::SendUiSelect(const std::string& id, int index, const std::string& action) {
+    cJSON* root = cJSON_CreateObject();
+    if (root == nullptr) {
+        return;
+    }
+    cJSON_AddStringToObject(root, "session_id", session_id_.c_str());
+    cJSON_AddStringToObject(root, "type", "ui_select");
+    cJSON_AddStringToObject(root, "id", id.c_str());
+    cJSON_AddNumberToObject(root, "index", index);
+    cJSON_AddStringToObject(root, "action", action.c_str());
+    char* printed = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (printed != nullptr) {
+        SendText(printed);
+        cJSON_free(printed);
+    }
 }
 
 bool Protocol::IsTimeout() const {
