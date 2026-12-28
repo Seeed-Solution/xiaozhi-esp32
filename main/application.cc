@@ -693,6 +693,7 @@ void Application::InitializeProtocol() {
     protocol_->OnAudioChannelClosed([this, &board]() {
         AdvanceAudioSessionGeneration();
         CancelTts();
+        board.DismissUiSelector();
         board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
         Schedule([this]() {
             preconnected_idle_channel_ = false;
@@ -1929,6 +1930,16 @@ bool Application::SendMcpMessageForSession(const std::string& payload,
 void Application::SendMcpMessage(std::string payload) {
     // Always schedule to run in main task for thread safety
     Schedule([this, payload = std::move(payload)]() { SendMcpMessageForSession(payload, 0); });
+}
+
+void Application::SendUiSelect(std::string id, int index, std::string action) {
+    Schedule([this, id = std::move(id), index, action = std::move(action)]() {
+        if (protocol_ && protocol_->IsAudioChannelOpened()) {
+            protocol_->SendUiSelect(id, index, action);
+        } else {
+            ESP_LOGW(TAG, "Ignoring ui_select (%s): audio channel not open", id.c_str());
+        }
+    });
 }
 
 void Application::SetAecMode(AecMode mode) {

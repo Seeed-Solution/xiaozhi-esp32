@@ -18,6 +18,7 @@
 #include "mcp_server.h"
 #include "settings.h"
 #include "watcher_settings_ui.h"
+#include "watcher_option_selector_ui.h"
 #include <wifi_manager.h>
 #include <ssid_manager.h>
 
@@ -252,6 +253,7 @@ private:
     i2c_master_bus_handle_t i2c_bus_;
     CustomLcdDisplay* display_ = nullptr;
     std::unique_ptr<WatcherSettingsUi> settings_ui_;
+    std::unique_ptr<WatcherOptionSelectorUi> option_selector_ui_;
     i2c_master_bus_handle_t touch_i2c_bus_ = nullptr;
     esp_lcd_touch_handle_t touch_handle_ = nullptr;
     std::unique_ptr<Knob> knob_;
@@ -389,6 +391,12 @@ private:
             return;
         }
 
+        if (option_selector_ui_ && option_selector_ui_->IsOpen()) {
+            option_selector_ui_->OnKnobRotate(clockwise);
+            power_save_timer_->WakeUp();
+            return;
+        }
+
         if (settings_ui_ && settings_ui_->IsOpen()) {
             settings_ui_->OnKnobRotate(clockwise);
             power_save_timer_->WakeUp();
@@ -456,6 +464,9 @@ private:
         iot_button_register_cb(btns, BUTTON_PRESS_DOWN, nullptr, [](void* button_handle, void* usr_data) {
             auto self = static_cast<SensecapWatcher*>(usr_data);
             self->knob_interrupt_consumed_.store(false);
+            if (self->option_selector_ui_ && self->option_selector_ui_->IsOpen()) {
+                return;
+            }
             if (self->settings_ui_ && self->settings_ui_->IsOpen()) {
                 return;
             }
@@ -474,6 +485,11 @@ private:
                 return;
             }
             self->power_save_timer_->WakeUp();
+
+            if (self->option_selector_ui_ && self->option_selector_ui_->IsOpen()) {
+                self->option_selector_ui_->OnKnobClick();
+                return;
+            }
 
             if (self->settings_ui_ && self->settings_ui_->IsOpen()) {
                 self->settings_ui_->OnKnobClick();
@@ -681,6 +697,9 @@ private:
 
         display_->SetGestureCallback([this](lv_dir_t dir) {
             power_save_timer_->WakeUp();
+            if (option_selector_ui_ && option_selector_ui_->IsOpen()) {
+                return;
+            }
             if (settings_ui_ == nullptr) return;
             if (settings_ui_->IsOpen()) {
                 settings_ui_->HandleTouchGesture(dir);
@@ -698,6 +717,90 @@ private:
                 settings_ui_->Open(WatcherSettingsPage::Parameters);
             }
         });
+    }
+
+    void InitializeOptionSelectorUi() {
+        option_selector_ui_ = std::make_unique<WatcherOptionSelectorUi>(
+            display_, [](const std::string& id, int index, const std::string& action) {
+                Application::GetInstance().SendUiSelect(id, index, action);
+            });
+        option_selector_ui_->SetActivityCallback([this]() {
+            if (power_save_timer_) {
+                power_save_timer_->WakeUp();
+            }
+        });
+
+        auto& mcp_server = McpServer::GetInstance();
+        mcp_server.AddUserOnlyTool(
+            "self.ui.show_options",
+            "Show interactive touch/knob option selector overlay on Watcher screen.",
+            PropertyList({
+                Property("id", kPropertyTypeString),
+                Property("title", kPropertyTypeString, std::string("请选择")),
+                Property("options", kPropertyTypeString),
+                Property("timeout_sec", kPropertyTypeInteger, 45, 5, 120),
+                Property("cancel_label", kPropertyTypeString, std::string("取消")),
+            }),
+            [this](const PropertyList& properties) -> ReturnValue {
+                std::string id = properties["id"].value<std::string>();
+                std::string title = properties["title"].value<std::string>();
+                std::string opts_json = properties["options"].value<std::string>();
+                int timeout_sec = properties["timeout_sec"].value<int>();
+                std::string cancel_label = properties["cancel_label"].value<std::string>();
+
+                cJSON* arr = cJSON_Parse(opts_json.c_str());
+                if (arr == nullptr || !cJSON_IsArray(arr)) {
+                    if (arr != nullptr) {
+                        cJSON_Delete(arr);
+                    }
+                    return std::string("{\"success\":false,\"error\":\"invalid options json\"}");
+                }
+                std::vector<WatcherOptionItem> items;
+                int n = cJSON_GetArraySize(arr);
+                for (int i = 0; i < n && items.size() < 5; ++i) {
+                    cJSON* elem = cJSON_GetArrayItem(arr, i);
+                    if (!cJSON_IsObject(elem)) {
+                        continue;
+                    }
+                    cJSON* lbl = cJSON_GetObjectItem(elem, "label");
+                    cJSON* det = cJSON_GetObjectItem(elem, "detail");
+                    if (cJSON_IsString(lbl) && lbl->valuestring != nullptr &&
+                        lbl->valuestring[0] != '\0') {
+                        WatcherOptionItem item;
+                        item.label = lbl->valuestring;
+                        if (cJSON_IsString(det) && det->valuestring != nullptr) {
+                            item.detail = det->valuestring;
+                        }
+                        items.push_back(std::move(item));
+                    }
+                }
+                cJSON_Delete(arr);
+                if (items.empty()) {
+                    return std::string("{\"success\":false,\"error\":\"empty options\"}");
+                }
+                if (option_selector_ui_) {
+                    if (settings_ui_ && settings_ui_->IsOpen()) {
+                        settings_ui_->Close(false);
+                    }
+                    option_selector_ui_->Show(id, title, items, timeout_sec, cancel_label);
+                }
+                return std::string("{\"success\":true,\"shown\":") + std::to_string(items.size()) +
+                       "}";
+            });
+
+        mcp_server.AddUserOnlyTool(
+            "self.ui.dismiss_options",
+            "Dismiss the interactive option selector overlay on Watcher screen.",
+            PropertyList({
+                Property("id", kPropertyTypeString, std::string("")),
+            }),
+            [this](const PropertyList& properties) -> ReturnValue {
+                std::string id = properties["id"].value<std::string>();
+                if (option_selector_ui_) {
+                    option_selector_ui_->Dismiss(id);
+                }
+                return std::string("{\"success\":true}");
+            });
     }
 
     uint16_t BatterygetVoltage(void) {
@@ -1392,6 +1495,7 @@ public:
         InitializeTouch();
         InitializeCamera();
         InitializeSettingsUi();
+        InitializeOptionSelectorUi();
         InitializeKnob();
         InitializeRemoteDisplay();
     }
@@ -1411,6 +1515,13 @@ public:
             AUDIO_CODEC_ES7243E_ADDR, 
             AUDIO_INPUT_REFERENCE);
         return &audio_codec;
+    }
+
+    virtual bool HasUiSelector() const override { return true; }
+    virtual void DismissUiSelector() override {
+        if (option_selector_ui_) {
+            option_selector_ui_->Dismiss("");
+        }
     }
 
     virtual Display* GetDisplay() override {

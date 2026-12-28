@@ -127,6 +127,7 @@ public:
         return audio_session_generation_.load(std::memory_order_acquire);
     }
     void SendMcpMessage(std::string payload);
+    void SendUiSelect(std::string id, int index, std::string action);
     // Must be called on the main task: validates session (if expected_generation != 0)
     // and sends immediately without re-scheduling.
     bool SendMcpMessageForSession(const std::string& payload, uint32_t expected_generation);
