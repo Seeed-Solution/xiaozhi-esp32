@@ -91,6 +91,7 @@ public:
     // Whether the board exposes interactive on-screen option selection
     // (self.ui.show_options / self.ui.dismiss_options + ui_select event).
     virtual bool HasUiSelector() const { return false; }
+    virtual void DismissUiSelector() {}
     virtual std::string GetSystemInfoJson();
     static const char* ResetReasonName(esp_reset_reason_t reason);
     virtual void SetPowerSaveLevel(PowerSaveLevel level) = 0;

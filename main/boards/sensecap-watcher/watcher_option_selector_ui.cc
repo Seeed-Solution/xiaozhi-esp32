@@ -127,7 +127,8 @@ void WatcherOptionSelectorUi::TimeoutTimerCallback(void* arg) {
 }
 
 void WatcherOptionSelectorUi::Show(const std::string& id, const std::string& title,
-                                   const std::vector<WatcherOptionItem>& options, int timeout_sec) {
+                                   const std::vector<WatcherOptionItem>& options, int timeout_sec,
+                                   const std::string& cancel_label) {
     if (display_ == nullptr || options.empty()) {
         return;
     }
@@ -288,7 +289,7 @@ void WatcherOptionSelectorUi::Show(const std::string& id, const std::string& tit
         lv_obj_add_flag(cancel_btn_, LV_OBJ_FLAG_CLICKABLE);
 
         cancel_label_ = lv_label_create(cancel_btn_);
-        lv_label_set_text(cancel_label_, "取消");
+        lv_label_set_text(cancel_label_, cancel_label.empty() ? "取消" : cancel_label.c_str());
         lv_obj_set_style_text_font(cancel_label_, cjk_font, 0);
         lv_obj_center(cancel_label_);
 

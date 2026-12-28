@@ -693,6 +693,7 @@ void Application::InitializeProtocol() {
     protocol_->OnAudioChannelClosed([this, &board]() {
         AdvanceAudioSessionGeneration();
         CancelTts();
+        board.DismissUiSelector();
         board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
         Schedule([this]() {
             preconnected_idle_channel_ = false;

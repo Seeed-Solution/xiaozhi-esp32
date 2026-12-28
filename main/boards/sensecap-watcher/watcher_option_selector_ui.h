@@ -27,7 +27,8 @@ public:
     void SetActivityCallback(ActivityCallback cb) { activity_cb_ = std::move(cb); }
 
     void Show(const std::string& id, const std::string& title,
-              const std::vector<WatcherOptionItem>& options, int timeout_sec = 45);
+              const std::vector<WatcherOptionItem>& options, int timeout_sec = 45,
+              const std::string& cancel_label = "取消");
     void Dismiss(const std::string& id = "");
     bool IsOpen() const { return is_open_.load(std::memory_order_acquire); }
 

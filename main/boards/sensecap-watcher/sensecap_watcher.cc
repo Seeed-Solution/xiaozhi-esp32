@@ -739,12 +739,14 @@ private:
                 Property("title", kPropertyTypeString, std::string("请选择")),
                 Property("options", kPropertyTypeString),
                 Property("timeout_sec", kPropertyTypeInteger, 45, 5, 120),
+                Property("cancel_label", kPropertyTypeString, std::string("取消")),
             }),
             [this](const PropertyList& properties) -> ReturnValue {
                 std::string id = properties["id"].value<std::string>();
                 std::string title = properties["title"].value<std::string>();
                 std::string opts_json = properties["options"].value<std::string>();
                 int timeout_sec = properties["timeout_sec"].value<int>();
+                std::string cancel_label = properties["cancel_label"].value<std::string>();
 
                 cJSON* arr = cJSON_Parse(opts_json.c_str());
                 if (arr == nullptr || !cJSON_IsArray(arr)) {
@@ -780,7 +782,7 @@ private:
                     if (settings_ui_ && settings_ui_->IsOpen()) {
                         settings_ui_->Close(false);
                     }
-                    option_selector_ui_->Show(id, title, items, timeout_sec);
+                    option_selector_ui_->Show(id, title, items, timeout_sec, cancel_label);
                 }
                 return std::string("{\"success\":true,\"shown\":") + std::to_string(items.size()) +
                        "}";
@@ -1516,6 +1518,11 @@ public:
     }
 
     virtual bool HasUiSelector() const override { return true; }
+    virtual void DismissUiSelector() override {
+        if (option_selector_ui_) {
+            option_selector_ui_->Dismiss("");
+        }
+    }
 
     virtual Display* GetDisplay() override {
         return display_;
