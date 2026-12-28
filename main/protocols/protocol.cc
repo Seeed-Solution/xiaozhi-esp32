@@ -160,3 +160,42 @@ bool Protocol::IsTimeout() const {
     }
     return timeout;
 }
+
+std::string Protocol::ExtractHelloLanguage(const std::string& hello_json) {
+    if (hello_json.empty()) {
+        return "";
+    }
+    cJSON* root = cJSON_ParseWithLength(hello_json.data(), hello_json.size());
+    if (root == nullptr) {
+        return "";
+    }
+    std::string result;
+    const cJSON* language = cJSON_GetObjectItemCaseSensitive(root, "language");
+    if (cJSON_IsString(language) && language->valuestring != nullptr) {
+        result = language->valuestring;
+    }
+    cJSON_Delete(root);
+    return result;
+}
+
+bool Protocol::ShouldCloseForLanguageChange(const std::string& session_language,
+                                            const std::string& board_language,
+                                            const std::string& target_language) {
+    const std::string& effective_target = board_language.empty() ? target_language : board_language;
+    return session_language != effective_target;
+}
+
+std::string Protocol::hello_language() const {
+    std::lock_guard<std::mutex> lock(hello_language_mutex_);
+    return hello_language_;
+}
+
+void Protocol::SetHelloLanguage(const std::string& language) {
+    std::lock_guard<std::mutex> lock(hello_language_mutex_);
+    hello_language_ = language;
+}
+
+void Protocol::ClearHelloLanguage() {
+    std::lock_guard<std::mutex> lock(hello_language_mutex_);
+    hello_language_.clear();
+}

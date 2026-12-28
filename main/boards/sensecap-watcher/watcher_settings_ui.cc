@@ -744,6 +744,12 @@ void WatcherSettingsUi::BuildContentList(bool scrollable) {
 }
 
 void WatcherSettingsUi::ScheduleNvsCommit() {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    // Avoid firing nvs_commit() during the 200ms exit animation (Flash XIP
+    // pause stalls rendering); FinishClose() flushes all dirty flags afterward.
+    if (drawer_state_ == DrawerState::Closing) {
+        return;
+    }
     if (nvs_timer_ != nullptr) {
         esp_timer_stop(nvs_timer_);
         // Debounced because dragging a slider fires VALUE_CHANGED on every
@@ -860,7 +866,12 @@ void WatcherSettingsUi::CommitPendingSettings() {
             Settings sys("system", true);
             sys.SetString("language", code);
             ESP_LOGI(TAG, "Committed language to NVS: %s", code);
-            if (lang_cb) {
+            bool superseded = false;
+            {
+                std::lock_guard<std::recursive_mutex> lock(mutex_);
+                superseded = dirty_language_;
+            }
+            if (lang_cb && !superseded) {
                 lang_cb(code);
             }
         }
@@ -978,13 +989,10 @@ void WatcherSettingsUi::Close(bool animated) {
 
     if (root_ == nullptr || drawer_state_ == DrawerState::Closed) return;
 
-    // Persist before the exit animation so a knob-only change (which is only
-    // highlighted, not applied) is never lost on dismissal.
-    FlushPendingChanges();
-
     if (!animated) {
         // Immediate synchronous close: cancel any in-flight exit animation
-        // to prevent use-after-free callbacks, then destroy widgets immediately.
+        // to prevent use-after-free callbacks, then destroy widgets and flush
+        // pending changes immediately inside FinishClose().
         if (root_ != nullptr) {
             lv_anim_delete(root_, nullptr);
         }
@@ -993,6 +1001,12 @@ void WatcherSettingsUi::Close(bool animated) {
     }
 
     if (drawer_state_ == DrawerState::Closing) return;
+
+    // Cancel any armed debounce timer so no Flash XIP pause fires mid-animation;
+    // FinishClose() will dispatch the async NVS commit once the drawer is gone.
+    if (nvs_timer_ != nullptr) {
+        esp_timer_stop(nvs_timer_);
+    }
 
     drawer_state_ = DrawerState::Closing;
     lv_anim_delete(root_, nullptr);
@@ -1041,6 +1055,9 @@ void WatcherSettingsUi::FinishClose() {
     }
     drawer_state_ = DrawerState::Closed;
     dismiss_tracking_ = false;
+    // Persist after the exit animation completes and widgets are destroyed so
+    // SPI Flash writes never stall the 200ms slide-out animation.
+    FlushPendingChanges();
     if (close_cb_) {
         close_cb_();
     }

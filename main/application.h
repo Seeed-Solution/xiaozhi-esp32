@@ -145,6 +145,14 @@ public:
     void CloseAudioChannelIfOpened();
 
     /**
+     * Request closing the current audio channel only if its hello handshake
+     * language differs from the active target language (thread-safe).
+     * Prevents a delayed callback from tearing down a session that already
+     * opened with the updated language.
+     */
+    void CloseAudioChannelIfLanguageDiffers(const std::string& target_language);
+
+    /**
      * Reset protocol resources (thread-safe)
      * Can be called from any task to release resources allocated after network connected
      * This includes closing audio channel, resetting protocol and ota objects

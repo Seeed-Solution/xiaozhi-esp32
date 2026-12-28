@@ -78,6 +78,7 @@ bool WebsocketProtocol::IsAudioChannelOpened() const {
 
 void WebsocketProtocol::CloseAudioChannel(bool send_goodbye) {
     (void)send_goodbye;  // Websocket doesn't need to send goodbye message
+    ClearHelloLanguage();
     websocket_.reset();
 }
 
@@ -192,7 +193,9 @@ bool WebsocketProtocol::OpenAudioChannel() {
 
     // Send hello message to describe the client
     auto message = GetHelloMessage();
+    SetHelloLanguage(ExtractHelloLanguage(message));
     if (!SendText(message)) {
+        ClearHelloLanguage();
         return false;
     }
 
@@ -201,6 +204,7 @@ bool WebsocketProtocol::OpenAudioChannel() {
         xEventGroupWaitBits(event_group_handle_, WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT, pdTRUE,
                             pdFALSE, pdMS_TO_TICKS(10000));
     if (!(bits & WEBSOCKET_PROTOCOL_SERVER_HELLO_EVENT)) {
+        ClearHelloLanguage();
         ESP_LOGE(TAG, "Failed to receive server hello");
         SetError(Lang::Strings::SERVER_TIMEOUT);
         return false;

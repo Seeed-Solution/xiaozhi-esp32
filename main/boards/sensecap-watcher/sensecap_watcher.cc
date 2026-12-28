@@ -695,9 +695,9 @@ private:
             [this]() { return BatterygetVoltage(); }
         );
         settings_ui_->SetLanguageChangedCallback([this](const std::string& lang_code) {
-            ESP_LOGI(TAG, "Language changed to '%s'; closing open audio channel if any",
+            ESP_LOGI(TAG, "Language changed to '%s'; closing stale audio channel if any",
                      lang_code.c_str());
-            Application::GetInstance().CloseAudioChannelIfOpened();
+            Application::GetInstance().CloseAudioChannelIfLanguageDiffers(lang_code);
         });
 
         display_->SetGestureCallback([this](lv_dir_t dir) {
