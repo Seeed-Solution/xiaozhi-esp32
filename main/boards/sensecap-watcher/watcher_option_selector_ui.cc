@@ -173,7 +173,7 @@ void WatcherOptionSelectorUi::Show(const std::string& id, const std::string& tit
             root_, static_cast<lv_obj_flag_t>(LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_GESTURE_BUBBLE));
 
         const bool is_english = is_english_provider_ && is_english_provider_();
-        const char* default_title = is_english ? "Select Option" : "请选择物料";
+        const char* default_title = is_english ? "Select Option" : "请选择";
         const char* default_cancel = is_english ? "Cancel" : "取消";
 
         // Header title inside circular bezel
